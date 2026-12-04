@@ -57,6 +57,13 @@ SILLYDEV_API_URL = "https://sillydev.co.uk/panel/api/client"
 
 RESTART_STATUS_FILE = BASE_DIR / "restart_status.json"
 
+RESTART_DELAY = 10
+MAX_RESTART_DELAY = 60
+
+TELEGRAM_RETRIES = 3
+VC_NOTIFICATION_DELETE_SECONDS = 5
+COMMAND_DELETE_DELAY = 1
+
 if not API_ID_TEXT.isdigit() or not API_HASH or not BOT_TOKEN:
     raise ValueError("API_ID, API_HASH और BOT_TOKEN .env में जाँचें।")
 
@@ -64,14 +71,6 @@ API_ID = int(API_ID_TEXT)
 
 BOT_TITLE = "🎵 PANDEY MUSIC BOT"
 POWERED_BY = "👑 POWERED BY @The_PANDEY_G"
-
-RESTART_DELAY = 10
-MAX_RESTART_DELAY = 60
-
-CLEANUP_AFTER_TRACK = True
-TELEGRAM_RETRIES = 3
-
-VC_NOTIFICATION_DELETE_SECONDS = 5
 
 
 # ==================================================
@@ -95,6 +94,7 @@ vc_missing_chats = set()
 
 preloaded_audio = {}
 preload_tasks = {}
+
 PRELOAD_URL_TTL = 20 * 60
 
 http = requests.Session()
@@ -532,7 +532,6 @@ async def voice_participant_handler(_, update):
                 f"<code>{safe_text(user_id or 'Not Available')}</code>"
             )
 
-        # Join/Leave notification 5 seconds बाद delete होगा
         await send_vc_notification(
             chat_id,
             heading
@@ -613,33 +612,90 @@ def music_keyboard(chat_id):
 
 async def safe_delete(message):
     try:
-        await message.delete()
-        print("🗑️ Command Message Deleted")
+        if not message or not message.id:
+            print("❌ DELETE ERROR: Invalid message")
+            return False
+
+        await bot.delete_messages(
+            chat_id=message.chat.id,
+            message_ids=message.id
+        )
+
+        print(
+            f"✅ COMMAND DELETE SUCCESS: "
+            f"Chat={message.chat.id} "
+            f"Message={message.id}"
+        )
+
+        return True
 
     except FloodWait as error:
-        print(f"⏳ Delete FloodWait: {error.value}s")
-        await asyncio.sleep(int(error.value) + 1)
+        wait_time = int(error.value) + 1
+
+        print(f"⏳ COMMAND DELETE FLOODWAIT: {wait_time}s")
+
+        await asyncio.sleep(wait_time)
 
         try:
-            await message.delete()
-        except Exception:
-            pass
+            await bot.delete_messages(
+                chat_id=message.chat.id,
+                message_ids=message.id
+            )
+
+            print(
+                f"✅ COMMAND DELETE SUCCESS AFTER RETRY: "
+                f"{message.id}"
+            )
+
+            return True
+
+        except Exception as retry_error:
+            print(
+                f"❌ COMMAND DELETE RETRY ERROR: "
+                f"{type(retry_error).__name__}: {retry_error}"
+            )
+
+            return False
 
     except Exception as error:
-        print(f"⚠️ Message Delete नहीं हुआ: {error}")
+        print(
+            f"❌ COMMAND DELETE ERROR: "
+            f"{type(error).__name__}: {error}"
+        )
+
+        return False
 
 
 def auto_delete_command(func):
     @wraps(func)
     async def wrapper(client, message, *args, **kwargs):
-        await safe_delete(message)
 
-        return await func(
-            client,
-            message,
-            *args,
-            **kwargs
-        )
+        # STEP 1: Command पहले execute होगा
+        try:
+            result = await func(
+                client,
+                message,
+                *args,
+                **kwargs
+            )
+
+        except Exception:
+            traceback.print_exc()
+            raise
+
+        # STEP 2: Command execute होने के बाद delete होगा
+        try:
+            await asyncio.sleep(COMMAND_DELETE_DELAY)
+
+            await safe_delete(message)
+
+        except Exception as error:
+            print(
+                f"❌ AUTO DELETE WRAPPER ERROR: "
+                f"{type(error).__name__}: {error}"
+            )
+
+        return result
 
     return wrapper
 
@@ -1937,13 +1993,11 @@ async def register_bot_commands():
         BotCommand("restart", "Restart bot server (Owner only)"),
     ]
 
-    # Default command menu
     await bot.set_bot_commands(
         commands,
         scope=BotCommandScopeDefault()
     )
 
-    # All Group Chats command menu
     await bot.set_bot_commands(
         commands,
         scope=BotCommandScopeAllGroupChats()
@@ -2035,15 +2089,14 @@ async def main():
             )
         )
 
-        print("✅ Welcome / Group Leave Notifications Enabled")
-        print("✅ Voice Chat Started / Ended / Invite Notifications Enabled")
-        print("✅ Voice Chat Participant Join / Leave Notifications Enabled")
-        print("✅ VC Join/Leave Notification Auto Delete: 5 Seconds")
-        print("✅ Voice Chat Started / Ended Notifications Retained")
-        print("✅ Voice Chat Auto-Start Enabled: /play and /startvc")
-        print("✅ Complete Voice Chat End Enabled: /endvc")
+        print("✅ Group Service Notifications Enabled")
+        print("✅ Voice Chat Participant Notifications Enabled")
+        print("✅ VC Join/Leave Auto Delete: 5 Seconds")
+        print("✅ Command Auto Delete: Enabled")
+        print("✅ Command Delete Delay: 1 Second")
+        print("✅ Voice Chat Auto-Start Enabled")
+        print("✅ Complete Voice Chat End Enabled")
         print("✅ Next Song Audio Preload Enabled")
-        print("✅ Instant Skip Enabled: active call is reused")
 
         for command_name, callback in handlers:
             bot.add_handler(
@@ -2062,11 +2115,6 @@ async def main():
             )
         )
 
-        print("✅ Instant Auto Delete Enabled")
-        print("✅ Memory Cleanup Enabled")
-        print("✅ FloodWait Handling Enabled")
-        print("✅ Auto Recovery Enabled")
-        print("✅ Music Buttons Registered")
         print("🎵 PANDEY MUSIC BOT ONLINE!")
         print("👑 POWERED BY @The_PANDEY_G")
         print("🌐 Multi-Group Queue Enabled!")
