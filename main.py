@@ -21,6 +21,8 @@ from pyrogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     BotCommand,
+    BotCommandScopeDefault,
+    BotCommandScopeAllGroupChats,
 )
 from pyrogram.errors import FloodWait
 from pyrogram.raw import functions
@@ -68,6 +70,8 @@ MAX_RESTART_DELAY = 60
 
 CLEANUP_AFTER_TRACK = True
 TELEGRAM_RETRIES = 3
+
+VC_NOTIFICATION_DELETE_SECONDS = 5
 
 
 # ==================================================
@@ -406,6 +410,79 @@ async def group_service_handler(client, message):
         traceback.print_exc()
 
 
+# ==================================================
+# VC NOTIFICATION AUTO DELETE
+# ==================================================
+
+async def delete_notification_after_5_seconds(chat_id, message_id):
+    try:
+        await asyncio.sleep(VC_NOTIFICATION_DELETE_SECONDS)
+
+        await bot.delete_messages(
+            chat_id=chat_id,
+            message_ids=message_id
+        )
+
+        print(
+            f"🗑️ VC Notification Deleted: "
+            f"{chat_id}/{message_id}"
+        )
+
+    except FloodWait as error:
+        wait_time = int(error.value) + 1
+
+        print(
+            f"⏳ VC Notification Delete FloodWait: "
+            f"{wait_time}s"
+        )
+
+        await asyncio.sleep(wait_time)
+
+        try:
+            await bot.delete_messages(
+                chat_id=chat_id,
+                message_ids=message_id
+            )
+        except Exception as delete_error:
+            print(
+                f"⚠️ VC Notification Delete Error: "
+                f"{delete_error}"
+            )
+
+    except Exception as error:
+        print(
+            f"⚠️ VC Notification Delete Error: "
+            f"{error}"
+        )
+
+
+async def send_vc_notification(chat_id, text):
+    try:
+        sent_message = await telegram_send(
+            chat_id,
+            text,
+            disable_web_page_preview=True
+        )
+
+        if sent_message:
+            asyncio.create_task(
+                delete_notification_after_5_seconds(
+                    chat_id,
+                    sent_message.id
+                )
+            )
+
+        return sent_message
+
+    except Exception as error:
+        print(f"⚠️ VC Notification Send Error: {error}")
+        return None
+
+
+# ==================================================
+# VOICE CHAT PARTICIPANT JOIN / LEAVE
+# ==================================================
+
 async def voice_participant_handler(_, update):
     try:
         chat_id = getattr(update, "chat_id", None)
@@ -455,10 +532,15 @@ async def voice_participant_handler(_, update):
                 f"<code>{safe_text(user_id or 'Not Available')}</code>"
             )
 
-        await telegram_send(
+        # Join/Leave notification 5 seconds बाद delete होगा
+        await send_vc_notification(
             chat_id,
-            heading + "\n\n" + info + "\n\n" + detail + owner_footer(),
-            disable_web_page_preview=True
+            heading
+            + "\n\n"
+            + info
+            + "\n\n"
+            + detail
+            + owner_footer()
         )
 
     except Exception as error:
@@ -941,21 +1023,11 @@ async def startvc_command(client, message):
 # ==================================================
 
 async def end_voice_chat_completely(chat_id):
-    """
-    पहले Music/Assistant को बंद करता है।
-    फिर Telegram Group Call को DiscardGroupCall से समाप्त करता है।
-    """
-
-    # Music, Queue, Preload और Assistant disconnect
     await stop_action(chat_id)
 
-    # Loop भी बंद करें
     loop_enabled.discard(chat_id)
-
-    # Voice Chat का cached missing status साफ करें
     vc_missing_chats.discard(chat_id)
 
-    # Telegram से मौजूदा Group Call की जानकारी लें
     peer = await user.resolve_peer(chat_id)
 
     full_chat = await user.invoke(
@@ -973,7 +1045,6 @@ async def end_voice_chat_completely(chat_id):
     if not group_call:
         return False, "Group Voice Chat पहले से बंद है।"
 
-    # पूरे Telegram Group Voice Chat को समाप्त करें
     await user.invoke(
         functions.phone.DiscardGroupCall(
             call=group_call
@@ -1866,9 +1937,20 @@ async def register_bot_commands():
         BotCommand("restart", "Restart bot server (Owner only)"),
     ]
 
-    await bot.set_bot_commands(commands)
+    # Default command menu
+    await bot.set_bot_commands(
+        commands,
+        scope=BotCommandScopeDefault()
+    )
 
-    print("✅ Telegram Bot Commands Menu Updated")
+    # All Group Chats command menu
+    await bot.set_bot_commands(
+        commands,
+        scope=BotCommandScopeAllGroupChats()
+    )
+
+    print("✅ Default Commands Menu Updated")
+    print("✅ All Group Chats Commands Menu Updated")
 
 
 # ==================================================
@@ -1956,6 +2038,8 @@ async def main():
         print("✅ Welcome / Group Leave Notifications Enabled")
         print("✅ Voice Chat Started / Ended / Invite Notifications Enabled")
         print("✅ Voice Chat Participant Join / Leave Notifications Enabled")
+        print("✅ VC Join/Leave Notification Auto Delete: 5 Seconds")
+        print("✅ Voice Chat Started / Ended Notifications Retained")
         print("✅ Voice Chat Auto-Start Enabled: /play and /startvc")
         print("✅ Complete Voice Chat End Enabled: /endvc")
         print("✅ Next Song Audio Preload Enabled")
