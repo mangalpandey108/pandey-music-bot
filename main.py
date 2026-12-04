@@ -1,4 +1,3 @@
-
 import os
 import asyncio
 import traceback
@@ -62,7 +61,6 @@ MAX_RESTART_DELAY = 60
 
 TELEGRAM_RETRIES = 3
 VC_NOTIFICATION_DELETE_SECONDS = 5
-COMMAND_DELETE_DELAY = 1
 
 if not API_ID_TEXT.isdigit() or not API_HASH or not BOT_TOKEN:
     raise ValueError("API_ID, API_HASH और BOT_TOKEN .env में जाँचें।")
@@ -666,13 +664,28 @@ async def safe_delete(message):
         return False
 
 
+# ==================================================
+# IMMEDIATE COMMAND AUTO DELETE
+# ==================================================
+
 def auto_delete_command(func):
     @wraps(func)
     async def wrapper(client, message, *args, **kwargs):
 
-        # STEP 1: Command पहले execute होगा
+        # पहले command message delete करने की कोशिश होगी।
+        # इसके बाद ही command handler execute होगा।
         try:
-            result = await func(
+            await safe_delete(message)
+
+        except Exception as error:
+            print(
+                f"⚠️ IMMEDIATE COMMAND DELETE ERROR: "
+                f"{type(error).__name__}: {error}"
+            )
+
+        # Command delete attempt के बाद original function चलेगा।
+        try:
+            return await func(
                 client,
                 message,
                 *args,
@@ -682,20 +695,6 @@ def auto_delete_command(func):
         except Exception:
             traceback.print_exc()
             raise
-
-        # STEP 2: Command execute होने के बाद delete होगा
-        try:
-            await asyncio.sleep(COMMAND_DELETE_DELAY)
-
-            await safe_delete(message)
-
-        except Exception as error:
-            print(
-                f"❌ AUTO DELETE WRAPPER ERROR: "
-                f"{type(error).__name__}: {error}"
-            )
-
-        return result
 
     return wrapper
 
@@ -2092,8 +2091,7 @@ async def main():
         print("✅ Group Service Notifications Enabled")
         print("✅ Voice Chat Participant Notifications Enabled")
         print("✅ VC Join/Leave Auto Delete: 5 Seconds")
-        print("✅ Command Auto Delete: Enabled")
-        print("✅ Command Delete Delay: 1 Second")
+        print("✅ Immediate Command Auto Delete Enabled")
         print("✅ Voice Chat Auto-Start Enabled")
         print("✅ Complete Voice Chat End Enabled")
         print("✅ Next Song Audio Preload Enabled")
