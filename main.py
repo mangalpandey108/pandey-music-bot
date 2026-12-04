@@ -428,12 +428,7 @@ async def delete_notification_after_5_seconds(chat_id, message_id):
 
     except FloodWait as error:
         wait_time = int(error.value) + 1
-
-        print(
-            f"⏳ VC Notification Delete FloodWait: "
-            f"{wait_time}s"
-        )
-
+        print(f"⏳ VC Notification Delete FloodWait: {wait_time}s")
         await asyncio.sleep(wait_time)
 
         try:
@@ -441,23 +436,37 @@ async def delete_notification_after_5_seconds(chat_id, message_id):
                 chat_id=chat_id,
                 message_ids=message_id
             )
+            print(
+                f"🗑️ VC Notification Deleted After Retry: "
+                f"{chat_id}/{message_id}"
+            )
         except Exception as delete_error:
             print(
-                f"⚠️ VC Notification Delete Error: "
-                f"{delete_error}"
+                f"⚠️ VC Notification Delete Error | "
+                f"Chat={chat_id} Message={message_id} | "
+                f"{type(delete_error).__name__}: {delete_error}"
             )
 
     except Exception as error:
         print(
-            f"⚠️ VC Notification Delete Error: "
-            f"{error}"
+            f"⚠️ VC Notification Delete Error | "
+            f"Chat={chat_id} Message={message_id} | "
+            f"{type(error).__name__}: {error}"
         )
 
 
 async def send_vc_notification(chat_id, text):
     try:
+        if not chat_id:
+            print("⚠️ VC Notification Skipped: invalid chat_id")
+            return None
+
+        # Resolve through the Bot session before sending.
+        resolved_chat = await bot.get_chat(int(chat_id))
+        target_chat_id = resolved_chat.id
+
         sent_message = await telegram_send(
-            chat_id,
+            target_chat_id,
             text,
             disable_web_page_preview=True
         )
@@ -465,7 +474,7 @@ async def send_vc_notification(chat_id, text):
         if sent_message:
             asyncio.create_task(
                 delete_notification_after_5_seconds(
-                    chat_id,
+                    target_chat_id,
                     sent_message.id
                 )
             )
@@ -473,7 +482,11 @@ async def send_vc_notification(chat_id, text):
         return sent_message
 
     except Exception as error:
-        print(f"⚠️ VC Notification Send Error: {error}")
+        print(
+            f"⚠️ VC Notification Send/Resolve Error | "
+            f"OriginalChat={chat_id} | "
+            f"{type(error).__name__}: {error}"
+        )
         return None
 
 
@@ -610,8 +623,29 @@ def music_keyboard(chat_id):
 
 async def safe_delete(message):
     try:
-        if not message or not message.id:
-            print("❌ DELETE ERROR: Invalid message")
+        if not message or not message.id or not message.chat:
+            print("❌ COMMAND DELETE ERROR: Invalid message/chat")
+            return False
+
+        service_fields = (
+            "new_chat_members",
+            "left_chat_member",
+            "new_chat_title",
+            "new_chat_photo",
+            "delete_chat_photo",
+            "group_chat_created",
+            "supergroup_chat_created",
+            "channel_chat_created",
+            "video_chat_started",
+            "video_chat_ended",
+            "video_chat_members_invited",
+        )
+
+        if any(getattr(message, field, None) for field in service_fields):
+            print(
+                f"ℹ️ COMMAND DELETE SKIPPED: service message | "
+                f"Chat={message.chat.id} Message={message.id}"
+            )
             return False
 
         await bot.delete_messages(
@@ -624,14 +658,15 @@ async def safe_delete(message):
             f"Chat={message.chat.id} "
             f"Message={message.id}"
         )
-
         return True
 
     except FloodWait as error:
         wait_time = int(error.value) + 1
-
-        print(f"⏳ COMMAND DELETE FLOODWAIT: {wait_time}s")
-
+        print(
+            f"⏳ COMMAND DELETE FLOODWAIT: "
+            f"{wait_time}s | Chat={message.chat.id} "
+            f"Message={message.id}"
+        )
         await asyncio.sleep(wait_time)
 
         try:
@@ -639,28 +674,32 @@ async def safe_delete(message):
                 chat_id=message.chat.id,
                 message_ids=message.id
             )
-
             print(
                 f"✅ COMMAND DELETE SUCCESS AFTER RETRY: "
-                f"{message.id}"
+                f"Chat={message.chat.id} Message={message.id}"
             )
-
             return True
-
         except Exception as retry_error:
             print(
-                f"❌ COMMAND DELETE RETRY ERROR: "
+                f"❌ COMMAND DELETE RETRY ERROR | "
+                f"Chat={message.chat.id} Message={message.id} | "
                 f"{type(retry_error).__name__}: {retry_error}"
             )
-
             return False
 
     except Exception as error:
+        message_text = (
+            getattr(message, "text", None)
+            or getattr(message, "caption", None)
+            or ""
+        )
         print(
-            f"❌ COMMAND DELETE ERROR: "
+            f"❌ COMMAND DELETE ERROR | "
+            f"Chat={getattr(getattr(message, 'chat', None), 'id', 'Unknown')} "
+            f"Message={getattr(message, 'id', 'Unknown')} "
+            f"Text={message_text[:80]!r} | "
             f"{type(error).__name__}: {error}"
         )
-
         return False
 
 
@@ -671,27 +710,20 @@ async def safe_delete(message):
 def auto_delete_command(func):
     @wraps(func)
     async def wrapper(client, message, *args, **kwargs):
+        # हर command का message पहले delete होगा।
+        # Delete सफल होने के बाद ही command process होगी।
+        deleted = await safe_delete(message)
 
-        # पहले command message delete करने की कोशिश होगी।
-        # इसके बाद ही command handler execute होगा।
-        try:
-            await safe_delete(message)
-
-        except Exception as error:
+        if not deleted:
             print(
-                f"⚠️ IMMEDIATE COMMAND DELETE ERROR: "
-                f"{type(error).__name__}: {error}"
+                f"❌ COMMAND NOT PROCESSED: command message delete नहीं हुआ | "
+                f"Chat={getattr(getattr(message, 'chat', None), 'id', 'Unknown')} "
+                f"Message={getattr(message, 'id', 'Unknown')}"
             )
+            return
 
-        # Command delete attempt के बाद original function चलेगा।
         try:
-            return await func(
-                client,
-                message,
-                *args,
-                **kwargs
-            )
-
+            return await func(client, message, *args, **kwargs)
         except Exception:
             traceback.print_exc()
             raise
