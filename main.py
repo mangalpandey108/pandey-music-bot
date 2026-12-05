@@ -704,24 +704,28 @@ async def safe_delete(message):
 
 
 # ==================================================
-# IMMEDIATE COMMAND AUTO DELETE
+# NON-BLOCKING COMMAND AUTO DELETE
 # ==================================================
+
+# Background delete tasks को reference में रखते हैं ताकि task बीच में बंद न हो।
+background_delete_tasks = set()
 
 def auto_delete_command(func):
     @wraps(func)
     async def wrapper(client, message, *args, **kwargs):
-        # हर command का message पहले delete होगा।
-        # Delete सफल होने के बाद ही command process होगी।
-        deleted = await safe_delete(message)
-
-        if not deleted:
+        # Delete अलग background task में चलेगा। Command इसके लिए wait नहीं करेगी।
+        try:
+            delete_task = asyncio.create_task(safe_delete(message))
+            background_delete_tasks.add(delete_task)
+            delete_task.add_done_callback(background_delete_tasks.discard)
+        except Exception as delete_schedule_error:
             print(
-                f"❌ COMMAND NOT PROCESSED: command message delete नहीं हुआ | "
-                f"Chat={getattr(getattr(message, 'chat', None), 'id', 'Unknown')} "
-                f"Message={getattr(message, 'id', 'Unknown')}"
+                f"⚠️ COMMAND DELETE SCHEDULE ERROR | "
+                f"{type(delete_schedule_error).__name__}: "
+                f"{delete_schedule_error}"
             )
-            return
 
+        # Command का असली process तुरंत शुरू होगा, delete success जरूरी नहीं है।
         try:
             return await func(client, message, *args, **kwargs)
         except Exception:
@@ -2123,7 +2127,7 @@ async def main():
         print("✅ Group Service Notifications Enabled")
         print("✅ Voice Chat Participant Notifications Enabled")
         print("✅ VC Join/Leave Auto Delete: 5 Seconds")
-        print("✅ Immediate Command Auto Delete Enabled")
+        print("✅ Non-Blocking Command Auto Delete Enabled")
         print("✅ Voice Chat Auto-Start Enabled")
         print("✅ Complete Voice Chat End Enabled")
         print("✅ Next Song Audio Preload Enabled")
