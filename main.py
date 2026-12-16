@@ -412,11 +412,11 @@ async def group_service_handler(client, message):
 # VC NOTIFICATION AUTO DELETE
 # ==================================================
 
-async def delete_notification_after_5_seconds(chat_id, message_id):
+async def delete_notification_after_5_seconds(client, chat_id, message_id):
     try:
         await asyncio.sleep(VC_NOTIFICATION_DELETE_SECONDS)
 
-        await bot.delete_messages(
+        await client.delete_messages(
             chat_id=chat_id,
             message_ids=message_id
         )
@@ -432,7 +432,7 @@ async def delete_notification_after_5_seconds(chat_id, message_id):
         await asyncio.sleep(wait_time)
 
         try:
-            await bot.delete_messages(
+            await client.delete_messages(
                 chat_id=chat_id,
                 message_ids=message_id
             )
@@ -456,38 +456,54 @@ async def delete_notification_after_5_seconds(chat_id, message_id):
 
 
 async def send_vc_notification(chat_id, text):
-    try:
-        if not chat_id:
-            print("⚠️ VC Notification Skipped: invalid chat_id")
-            return None
+    if not chat_id:
+        print("⚠️ VC Notification Skipped: invalid chat_id")
+        return None
 
-        # Resolve through the Bot session before sending.
-        resolved_chat = await bot.get_chat(int(chat_id))
-        target_chat_id = resolved_chat.id
+    target_chat_id = int(chat_id)
+    last_error = None
 
-        sent_message = await telegram_send(
-            target_chat_id,
-            text,
-            disable_web_page_preview=True
-        )
+    # Bot client पहले; यदि उसे group access न मिले तो UserSession fallback।
+    for client_name, client in (("Bot", bot), ("UserSession", user)):
+        if not client:
+            continue
 
-        if sent_message:
+        try:
+            sent_message = await client.send_message(
+                target_chat_id,
+                text,
+                disable_web_page_preview=True
+            )
+
+            print(
+                f"✅ VC Notification Sent via {client_name}: "
+                f"{target_chat_id}"
+            )
+
             asyncio.create_task(
                 delete_notification_after_5_seconds(
+                    client,
                     target_chat_id,
                     sent_message.id
                 )
             )
+            return sent_message
 
-        return sent_message
+        except Exception as error:
+            last_error = error
+            print(
+                f"⚠️ VC Notification {client_name} Send Failed | "
+                f"Chat={target_chat_id} | "
+                f"{type(error).__name__}: {error}"
+            )
 
-    except Exception as error:
-        print(
-            f"⚠️ VC Notification Send/Resolve Error | "
-            f"OriginalChat={chat_id} | "
-            f"{type(error).__name__}: {error}"
-        )
-        return None
+    print(
+        f"❌ VC Notification Failed on both sessions | "
+        f"OriginalChat={chat_id} | "
+        f"{type(last_error).__name__ if last_error else 'Unknown'}: "
+        f"{last_error or 'No Telegram client available'}"
+    )
+    return None
 
 
 # ==================================================
@@ -1631,7 +1647,15 @@ async def skip_action(chat_id):
 
             return False, "अगला गाना शुरू नहीं हो पाया।"
 
-        await calls.leave_call(chat_id)
+        # Queue खाली होने पर Assistant को VC से disconnect नहीं करना है।
+        # Current stream को pause करके Assistant को Voice Chat में रहने दें।
+        try:
+            await calls.pause_stream(chat_id)
+        except Exception as pause_error:
+            print(
+                f"⚠️ Skip pause stream warning {chat_id}: "
+                f"{type(pause_error).__name__}: {pause_error}"
+            )
 
         old_song = current_songs.pop(chat_id, None)
 
@@ -1690,10 +1714,15 @@ async def stop_action(chat_id):
             old_song.clear()
             del old_song
 
+        # /stop और /end केवल Music रोकें; Assistant VC में जुड़ा रहेगा।
+        # पूरा Voice Chat केवल /endvc से बंद होगा।
         try:
-            await calls.leave_call(chat_id)
+            await calls.pause_stream(chat_id)
         except Exception as error:
-            print(f"⚠️ Leave Call: {error}")
+            print(
+                f"⚠️ Stop pause stream warning {chat_id}: "
+                f"{type(error).__name__}: {error}"
+            )
 
         memory_cleanup(
             chat_id,
