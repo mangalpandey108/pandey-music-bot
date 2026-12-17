@@ -90,12 +90,16 @@ stop_in_progress = set()
 
 vc_missing_chats = set()
 
+# Every VC end/restart changes this generation. Old extraction/playback work
+# is not allowed to start audio in a newer or ended VC session.
+chat_generation = defaultdict(int)
+USER_SESSION_ID = None
+
 preloaded_audio = {}
 preload_tasks = {}
+stream_started_at = {}
 
-PRELOAD_URL_TTL = 3 * 60
-PRELOAD_EARLY_END_SECONDS = 8
-preload_retry_songs = set()
+PRELOAD_URL_TTL = 20 * 60
 
 http = requests.Session()
 
@@ -295,6 +299,78 @@ async def resolve_call_user(user_id):
 
 
 # ==================================================
+# ADMIN PERMISSIONS
+# ==================================================
+
+async def is_group_admin(chat_id, user_id):
+    if not chat_id or not user_id or int(chat_id) > 0:
+        return False
+
+    try:
+        member = await bot.get_chat_member(int(chat_id), int(user_id))
+        status = str(getattr(member, "status", "")).lower()
+        return "administrator" in status or "owner" in status or "creator" in status
+    except Exception as error:
+        print(
+            f"⚠️ ADMIN CHECK FAILED | Chat={chat_id} User={user_id} | "
+            f"{type(error).__name__}: {error}"
+        )
+        return False
+
+
+def admin_only(func):
+    @wraps(func)
+    async def wrapper(client, message, *args, **kwargs):
+        person = getattr(message, "from_user", None)
+        if not person or not await is_group_admin(message.chat.id, person.id):
+            try:
+                await message.reply_text("⛔ यह command केवल Group Admin चला सकते हैं।")
+            except Exception:
+                pass
+            return None
+        return await func(client, message, *args, **kwargs)
+    return wrapper
+
+
+async def cleanup_chat_after_vc_end(chat_id, reason="voice_chat_ended"):
+    """Invalidate all old work and clear every item belonging to this VC."""
+    chat_generation[chat_id] += 1
+    queues[chat_id].clear()
+    queues.pop(chat_id, None)
+
+    song = current_songs.pop(chat_id, None)
+    if isinstance(song, dict):
+        song.clear()
+
+    clear_preload(chat_id)
+    stream_started_at.pop(chat_id, None)
+    loop_enabled.discard(chat_id)
+    vc_missing_chats.add(chat_id)
+
+    print(
+        f"🧹 VC STATE RESET | Chat={chat_id} | "
+        f"Generation={chat_generation[chat_id]} | Reason={reason}"
+    )
+    memory_cleanup(chat_id, reason=reason)
+
+
+async def assistant_left_voice_chat(chat_id):
+    """Mark Assistant as absent while retaining queued requests for recovery."""
+    chat_generation[chat_id] += 1
+    vc_missing_chats.add(chat_id)
+    clear_preload(chat_id)
+
+    current = current_songs.pop(chat_id, None)
+    if isinstance(current, dict):
+        queues[chat_id].appendleft(current)
+
+    print(
+        f"⚠️ ASSISTANT LEFT VC | Chat={chat_id} | "
+        f"Generation={chat_generation[chat_id]}"
+    )
+
+
+# ==================================================
 # GROUP SERVICE NOTIFICATIONS
 # ==================================================
 
@@ -338,6 +414,7 @@ async def group_service_handler(client, message):
             )
 
         if message.video_chat_started:
+            vc_missing_chats.discard(chat_id)
             starter = message.from_user
 
             text = "🎙️ <b>VOICE CHAT STARTED!</b>\n\n"
@@ -355,6 +432,11 @@ async def group_service_handler(client, message):
             )
 
         if message.video_chat_ended:
+            await cleanup_chat_after_vc_end(
+                chat_id,
+                reason="telegram_video_chat_ended"
+            )
+
             text = (
                 "🔴 <b>VOICE CHAT ENDED</b>\n\n"
                 "Group का Voice Chat बंद हो गया है।"
@@ -417,24 +499,43 @@ async def group_service_handler(client, message):
 async def delete_notification_after_5_seconds(client, chat_id, message_id):
     try:
         await asyncio.sleep(VC_NOTIFICATION_DELETE_SECONDS)
-        await client.delete_messages(chat_id=chat_id, message_ids=message_id)
-        print(f"🗑️ VC Notification Deleted: {chat_id}/{message_id}")
+
+        await client.delete_messages(
+            chat_id=chat_id,
+            message_ids=message_id
+        )
+
+        print(
+            f"🗑️ VC Notification Deleted: "
+            f"{chat_id}/{message_id}"
+        )
+
     except FloodWait as error:
         wait_time = int(error.value) + 1
         print(f"⏳ VC Notification Delete FloodWait: {wait_time}s")
         await asyncio.sleep(wait_time)
+
         try:
-            await client.delete_messages(chat_id=chat_id, message_ids=message_id)
-            print(f"🗑️ VC Notification Deleted After Retry: {chat_id}/{message_id}")
+            await client.delete_messages(
+                chat_id=chat_id,
+                message_ids=message_id
+            )
+            print(
+                f"🗑️ VC Notification Deleted After Retry: "
+                f"{chat_id}/{message_id}"
+            )
         except Exception as delete_error:
             print(
-                f"⚠️ VC Notification Delete Error | Chat={chat_id} "
-                f"Message={message_id} | {type(delete_error).__name__}: {delete_error}"
+                f"⚠️ VC Notification Delete Error | "
+                f"Chat={chat_id} Message={message_id} | "
+                f"{type(delete_error).__name__}: {delete_error}"
             )
+
     except Exception as error:
         print(
-            f"⚠️ VC Notification Delete Error | Chat={chat_id} "
-            f"Message={message_id} | {type(error).__name__}: {error}"
+            f"⚠️ VC Notification Delete Error | "
+            f"Chat={chat_id} Message={message_id} | "
+            f"{type(error).__name__}: {error}"
         )
 
 
@@ -443,36 +544,49 @@ async def send_vc_notification(chat_id, text):
         print("⚠️ VC Notification Skipped: invalid chat_id")
         return None
 
-    # Do not call get_chat first: that extra resolution can produce CHANNEL_INVALID.
-    # Try the bot, then the user session if the bot cannot post in this group.
+    target_chat_id = int(chat_id)
+    last_error = None
+
+    # Bot client पहले; यदि उसे group access न मिले तो UserSession fallback।
     for client_name, client in (("Bot", bot), ("UserSession", user)):
         if not client:
             continue
+
         try:
             sent_message = await client.send_message(
-                int(chat_id),
+                target_chat_id,
                 text,
                 disable_web_page_preview=True
             )
-            print(f"✅ VC Notification Sent via {client_name}: {chat_id}")
+
+            print(
+                f"✅ VC Notification Sent via {client_name}: "
+                f"{target_chat_id}"
+            )
+
             asyncio.create_task(
                 delete_notification_after_5_seconds(
-                    client, int(chat_id), sent_message.id
+                    client,
+                    target_chat_id,
+                    sent_message.id
                 )
             )
             return sent_message
-        except FloodWait as error:
-            print(
-                f"⚠️ VC Notification {client_name} FloodWait | "
-                f"Chat={chat_id} | Wait={int(error.value)}s"
-            )
+
         except Exception as error:
+            last_error = error
             print(
                 f"⚠️ VC Notification {client_name} Send Failed | "
-                f"Chat={chat_id} | {type(error).__name__}: {error}"
+                f"Chat={target_chat_id} | "
+                f"{type(error).__name__}: {error}"
             )
 
-    print(f"❌ VC Notification Failed on both sessions | OriginalChat={chat_id}")
+    print(
+        f"❌ VC Notification Failed on both sessions | "
+        f"OriginalChat={chat_id} | "
+        f"{type(last_error).__name__ if last_error else 'Unknown'}: "
+        f"{last_error or 'No Telegram client available'}"
+    )
     return None
 
 
@@ -514,6 +628,14 @@ async def voice_participant_handler(_, update):
         if not isinstance(user_id, int):
             peer = getattr(participant, "peer", None)
             user_id = getattr(peer, "user_id", None)
+
+        if USER_SESSION_ID and user_id == USER_SESSION_ID:
+            if "LEFT" in action_name or "KICK" in action_name:
+                await assistant_left_voice_chat(chat_id)
+            elif "JOIN" in action_name:
+                vc_missing_chats.discard(chat_id)
+                if queues.get(chat_id) and chat_id not in current_songs:
+                    asyncio.create_task(play_next(chat_id))
 
         person = await resolve_call_user(user_id)
 
@@ -903,6 +1025,7 @@ def clear_preload(chat_id):
 
 
 async def _preload_next_song(chat_id):
+    generation = chat_generation[chat_id]
     try:
         if not queues.get(chat_id):
             return
@@ -933,7 +1056,8 @@ async def _preload_next_song(chat_id):
         )
 
         if (
-            queues.get(chat_id)
+            chat_generation[chat_id] == generation
+            and queues.get(chat_id)
             and queues[chat_id][0].get("url") == video_url
         ):
             preloaded_audio[chat_id] = {
@@ -977,50 +1101,51 @@ def schedule_preload(chat_id):
     )
 
 
-async def get_audio_url_for_song(chat_id, song, force_fresh=False):
-    if force_fresh:
-        preloaded_audio.pop(chat_id, None)
-        print(f"🔄 FORCE FRESH AUDIO EXTRACTION: {song.get('title', 'Unknown')}")
-        return await asyncio.to_thread(extract_audio_url, song["url"]), False
-
+async def get_audio_url_for_song(chat_id, song):
     task = preload_tasks.get(chat_id)
+
     if task and not task.done():
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=20)
+            await asyncio.wait_for(
+                asyncio.shield(task),
+                timeout=20
+            )
+
         except asyncio.TimeoutError:
-            print(f"⚠️ PRELOAD WAIT TIMEOUT: {chat_id}; extracting directly")
+            print(
+                f"⚠️ PRELOAD WAIT TIMEOUT: "
+                f"{chat_id}; extracting directly"
+            )
+
         except Exception as error:
             print(f"⚠️ PRELOAD WAIT ERROR {chat_id}: {error}")
 
     cached = preloaded_audio.get(chat_id)
+
     if cached:
         is_match = cached.get("song_url") == song.get("url")
-        is_fresh = time.time() - cached.get("created_at", 0) < PRELOAD_URL_TTL
+
+        is_fresh = (
+            time.time() - cached.get("created_at", 0)
+            < PRELOAD_URL_TTL
+        )
+
         if is_match and is_fresh and cached.get("audio_url"):
             preloaded_audio.pop(chat_id, None)
-            print(f"🚀 USING PRELOADED AUDIO: {song.get('title', 'Unknown')}")
-            return cached["audio_url"], True
+
+            print(
+                f"🚀 USING PRELOADED AUDIO: "
+                f"{song.get('title', 'Unknown')}"
+            )
+
+            return cached["audio_url"]
+
         preloaded_audio.pop(chat_id, None)
 
-    return await asyncio.to_thread(extract_audio_url, song["url"]), False
-
-
-async def pause_voice_stream(chat_id):
-    """Pause audio without disconnecting the Assistant from the VC."""
-    for method_name in ("pause", "pause_stream"):
-        method = getattr(calls, method_name, None)
-        if callable(method):
-            return await method(chat_id)
-    raise AttributeError("Installed PyTgCalls में pause() method नहीं मिला।")
-
-
-async def resume_voice_stream(chat_id):
-    """Resume audio without reconnecting the Assistant."""
-    for method_name in ("resume", "resume_stream"):
-        method = getattr(calls, method_name, None)
-        if callable(method):
-            return await method(chat_id)
-    raise AttributeError("Installed PyTgCalls में resume() method नहीं मिला।")
+    return await asyncio.to_thread(
+        extract_audio_url,
+        song["url"]
+    )
 
 
 # ==================================================
@@ -1065,6 +1190,7 @@ async def start_voice_chat(chat_id):
 
 
 @auto_delete_command
+@admin_only
 async def startvc_command(client, message):
     chat_id = message.chat.id
 
@@ -1099,13 +1225,14 @@ async def startvc_command(client, message):
 # ==================================================
 
 async def end_voice_chat_completely(chat_id):
-    await stop_action(chat_id)
-
-    loop_enabled.discard(chat_id)
-    vc_missing_chats.discard(chat_id)
-    preload_retry_songs.difference_update(
-        key for key in list(preload_retry_songs) if key[0] == chat_id
-    )
+    await cleanup_chat_after_vc_end(chat_id, reason="endvc_requested")
+    try:
+        await calls.leave_call(chat_id)
+    except Exception as leave_error:
+        print(
+            f"ℹ️ Assistant leave before discard: "
+            f"{type(leave_error).__name__}: {leave_error}"
+        )
 
     peer = await user.resolve_peer(chat_id)
 
@@ -1122,7 +1249,7 @@ async def end_voice_chat_completely(chat_id):
     )
 
     if not group_call:
-        return False, "Group Voice Chat पहले से बंद है।"
+        return True, "Voice Chat पहले से बंद था; Queue और पुराने Tasks साफ कर दिए गए हैं।"
 
     await user.invoke(
         functions.phone.DiscardGroupCall(
@@ -1134,6 +1261,7 @@ async def end_voice_chat_completely(chat_id):
 
 
 @auto_delete_command
+@admin_only
 async def endvc_command(client, message):
     chat_id = message.chat.id
 
@@ -1183,107 +1311,150 @@ async def endvc_command(client, message):
 # PLAY NEXT
 # ==================================================
 
-async def play_next(chat_id, force_fresh=False):
+async def _resume_pending_queue(chat_id):
+    await asyncio.sleep(0.15)
+    if queues.get(chat_id) and chat_id not in playback_starting:
+        await play_next(chat_id)
+
+
+async def play_next(chat_id):
     if chat_id in playback_starting:
         return False
 
     playback_starting.add(chat_id)
+    generation = chat_generation[chat_id]
+    generation_changed = False
+
     try:
         while queues.get(chat_id):
+            if chat_generation[chat_id] != generation:
+                generation_changed = True
+                return False
+
             song = queues[chat_id].popleft()
-            audio_url = None
-            media_stream = None
-            used_preload = False
+            played = False
+            last_error = None
 
-            try:
-                print(f"🔎 Preparing: {song.get('title', 'Unknown')}")
-                audio_url, used_preload = await get_audio_url_for_song(
-                    chat_id, song, force_fresh=force_fresh
-                )
-                # Only the first dequeued song should bypass cache on a forced retry.
-                force_fresh = False
-
-                media_stream = MediaStream(audio_url, AudioQuality.HIGH)
-                await calls.play(
-                    chat_id,
-                    media_stream,
-                    config=GroupCallConfig(auto_start=True)
-                )
-
-                current_songs[chat_id] = song
-                song["_used_preload"] = used_preload
-                song["_playback_started_at"] = time.monotonic()
-                schedule_preload(chat_id)
-
+            for attempt in range(2):
+                audio_url = None
                 try:
-                    await telegram_send(
-                        chat_id,
-                        now_playing_text(song),
-                        reply_markup=music_keyboard(chat_id),
-                        disable_web_page_preview=True
+                    print(
+                        f"🔎 Preparing: {song.get('title', 'Unknown')} "
+                        f"| Chat={chat_id} | Attempt={attempt + 1}"
                     )
-                except Exception as send_error:
-                    print(f"⚠️ Now Playing message failed: {send_error}")
 
-                print(
-                    f"🎵 Playing: {song['title']} | Requester: {song['requester']} "
-                    f"| ID: {song.get('requester_id')} | Preloaded={used_preload}"
-                )
+                    if attempt == 0:
+                        audio_url = await get_audio_url_for_song(chat_id, song)
+                    else:
+                        clear_preload(chat_id)
+                        audio_url = await asyncio.to_thread(
+                            extract_audio_url,
+                            song["url"]
+                        )
+
+                    # Do not let an extraction started before VC-end play later.
+                    if chat_generation[chat_id] != generation:
+                        generation_changed = True
+                        song.clear()
+                        return False
+
+                    media_stream = MediaStream(audio_url, AudioQuality.HIGH)
+
+                    # auto_start=True is essential: PyTgCalls creates/joins the
+                    # group call if no active call is currently joined.
+                    await calls.play(
+                        chat_id,
+                        media_stream,
+                        config=GroupCallConfig(auto_start=True)
+                    )
+
+                    if chat_generation[chat_id] != generation:
+                        generation_changed = True
+                        song.clear()
+                        return False
+
+                    current_songs[chat_id] = song
+                    stream_started_at[chat_id] = time.monotonic()
+                    vc_missing_chats.discard(chat_id)
+                    schedule_preload(chat_id)
+
+                    try:
+                        await telegram_send(
+                            chat_id,
+                            now_playing_text(song),
+                            reply_markup=music_keyboard(chat_id),
+                            disable_web_page_preview=True
+                        )
+                    except Exception as send_error:
+                        print(f"⚠️ Now Playing message failed: {send_error}")
+
+                    print(
+                        f"🎵 Playing: {song['title']} | "
+                        f"Requester: {song['requester']} | "
+                        f"ID: {song.get('requester_id')} | Chat={chat_id}"
+                    )
+                    played = True
+                    break
+
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    last_error = error
+                    error_text = str(error).upper()
+                    error_name = type(error).__name__
+                    print(
+                        f"❌ SONG PLAY ERROR {chat_id} "
+                        f"Attempt={attempt + 1}: {error_name}: {error}"
+                    )
+                    traceback.print_exc()
+
+                    if chat_generation[chat_id] != generation:
+                        generation_changed = True
+                        song.clear()
+                        return False
+
+                    no_call = (
+                        "NOACTIVEGROUPCALL" in error_name.upper()
+                        or "GROUPCALL_NOT_FOUND" in error_text
+                        or "NO_ACTIVE_GROUP_CALL" in error_text
+                        or "GROUPCALL_INVALID" in error_text
+                    )
+
+                    if no_call:
+                        queues[chat_id].appendleft(song)
+                        vc_missing_chats.add(chat_id)
+                        print(
+                            f"⚠️ VC unavailable in {chat_id}; "
+                            "song retained for recovery."
+                        )
+                        return False
+
+                    if attempt == 0:
+                        continue
+
+            if played:
                 return True
 
-            except Exception as error:
-                error_name = type(error).__name__
-                print(
-                    f"❌ SONG PLAY ERROR {chat_id}: {error_name}: {error}"
+            # Two extraction/stream attempts failed; continue with next request.
+            song.clear()
+            memory_cleanup(chat_id, reason="song_play_failed")
+            try:
+                await telegram_send(
+                    chat_id,
+                    bot_header()
+                    + "❌ यह गाना नहीं चल पाया। अगले गाने की कोशिश कर रहा हूँ।"
                 )
-                traceback.print_exc()
-
-                if (
-                    "NoActiveGroupCall" in error_name
-                    or "GROUPCALL_NOT_FOUND" in str(error).upper()
-                    or "NO_ACTIVE_GROUP_CALL" in str(error).upper()
-                ):
-                    queues[chat_id].appendleft(song)
-                    vc_missing_chats.add(chat_id)
-                    if audio_url:
-                        preloaded_audio[chat_id] = {
-                            "song_url": song.get("url"),
-                            "audio_url": audio_url,
-                            "created_at": time.time(),
-                        }
-                    return False
-
-                # If cached/preloaded media failed at setup, retry this same song
-                # once with a newly extracted URL instead of dropping it.
-                if used_preload and not song.get("_preload_setup_retry"):
-                    song["_preload_setup_retry"] = True
-                    preloaded_audio.pop(chat_id, None)
-                    queues[chat_id].appendleft(song)
-                    print(f"🔁 PRELOAD SETUP FAILED; retrying fresh URL: {song.get('title')}")
-                    force_fresh = True
-                    continue
-
-                song.clear()
-                memory_cleanup(chat_id, reason="song_play_failed")
-                try:
-                    await telegram_send(
-                        chat_id,
-                        bot_header() + "❌ यह गाना नहीं चल पाया। अगले गाने की कोशिश कर रहा हूँ।"
-                    )
-                except Exception as notify_error:
-                    print(f"⚠️ Error message failed: {notify_error}")
-                force_fresh = False
-                continue
-
-            finally:
-                media_stream = None
-                audio_url = None
+            except Exception as notify_error:
+                print(f"⚠️ Error message failed: {notify_error}")
 
         current_songs.pop(chat_id, None)
         memory_cleanup(chat_id, reason="queue_finished")
         return False
+
     finally:
         playback_starting.discard(chat_id)
+        if generation_changed and queues.get(chat_id):
+            asyncio.create_task(_resume_pending_queue(chat_id))
 
 
 # ==================================================
@@ -1292,56 +1463,60 @@ async def play_next(chat_id, force_fresh=False):
 
 async def stream_ended_handler(_, update: StreamEnded):
     chat_id = update.chat_id
+
     print(f"🏁 STREAM ENDED: {chat_id}")
 
-    if chat_id in skip_in_progress or chat_id in stop_in_progress:
+    # VC-end notifications are authoritative: never advance an ended VC queue.
+    if chat_id in vc_missing_chats:
+        print(f"ℹ️ STREAM END IGNORED; VC is marked absent | {chat_id}")
+        return
+
+    # Replacing a stream can emit a delayed StreamEnded for the previous song.
+    # Ignore that event briefly so it cannot consume the newly-started song.
+    started_at = stream_started_at.get(chat_id, 0)
+    if started_at and time.monotonic() - started_at < 3.0:
+        print(f"ℹ️ STALE STREAM END IGNORED | {chat_id}")
+        return
+
+    if (
+        chat_id in skip_in_progress
+        or chat_id in stop_in_progress
+    ):
         return
 
     old_song = current_songs.pop(chat_id, None)
+
     if old_song:
-        started = old_song.get("_playback_started_at", time.monotonic())
-        elapsed = max(0, time.monotonic() - started)
-        retry_key = (chat_id, old_song.get("url"))
-
-        # A preloaded stream that ends almost immediately is treated as a bad
-        # cached URL. Retry that same track once with a fresh yt-dlp extraction.
-        if (
-            old_song.get("_used_preload")
-            and elapsed < PRELOAD_EARLY_END_SECONDS
-            and retry_key not in preload_retry_songs
-        ):
-            preload_retry_songs.add(retry_key)
-            old_song["_used_preload"] = False
-            old_song["_preload_setup_retry"] = True
-            old_song.pop("_playback_started_at", None)
-            preloaded_audio.pop(chat_id, None)
-            queues[chat_id].appendleft(old_song)
-            print(
-                f"🔁 PRELOADED STREAM ENDED EARLY ({elapsed:.1f}s); "
-                f"retrying fresh URL: {old_song.get('title')}"
-            )
-            await play_next(chat_id, force_fresh=True)
-            return
-
-        preload_retry_songs.discard(retry_key)
         if chat_id in loop_enabled:
-            old_song.pop("_used_preload", None)
-            old_song.pop("_playback_started_at", None)
-            old_song.pop("_preload_setup_retry", None)
             queues[chat_id].appendleft(old_song)
         else:
             old_song.clear()
+            del old_song
 
-    memory_cleanup(chat_id, reason="stream_ended")
+    memory_cleanup(
+        chat_id,
+        reason="stream_ended"
+    )
+
     if queues.get(chat_id):
         await play_next(chat_id)
+
     else:
         try:
-            await telegram_send(chat_id, bot_header() + "✅ Queue समाप्त हो गई।")
+            await telegram_send(
+                chat_id,
+                bot_header() + "✅ Queue समाप्त हो गई।"
+            )
+
         except Exception as error:
             print(f"⚠️ Queue end message failed: {error}")
+
         clear_preload(chat_id)
-        memory_cleanup(chat_id, reason="queue_empty")
+
+        memory_cleanup(
+            chat_id,
+            reason="queue_empty"
+        )
 
 
 # ==================================================
@@ -1506,12 +1681,13 @@ async def pause_action(chat_id):
     if chat_id not in current_songs:
         return False, "अभी कोई गाना नहीं चल रहा है।"
 
-    await pause_voice_stream(chat_id)
+    await calls.pause_stream(chat_id)
 
     return True, "⏸️ गाना रोक दिया गया है।"
 
 
 @auto_delete_command
+@admin_only
 async def pause_command(client, message):
     try:
         ok, result = await pause_action(message.chat.id)
@@ -1536,12 +1712,13 @@ async def resume_action(chat_id):
     if chat_id not in current_songs:
         return False, "अभी कोई गाना नहीं चल रहा है।"
 
-    await resume_voice_stream(chat_id)
+    await calls.resume_stream(chat_id)
 
     return True, "▶️ गाना फिर शुरू हो गया है।"
 
 
 @auto_delete_command
+@admin_only
 async def resume_command(client, message):
     try:
         ok, result = await resume_action(message.chat.id)
@@ -1590,11 +1767,15 @@ async def skip_action(chat_id):
 
             return False, "अगला गाना शुरू नहीं हो पाया।"
 
-        # Keep Assistant connected; only pause the stream when queue is empty.
+        # Queue खाली होने पर Assistant को VC से disconnect नहीं करना है।
+        # Current stream को pause करके Assistant को Voice Chat में रहने दें।
         try:
-            await pause_voice_stream(chat_id)
+            await calls.pause_stream(chat_id)
         except Exception as pause_error:
-            print(f"⚠️ Empty-queue pause warning {chat_id}: {pause_error}")
+            print(
+                f"⚠️ Skip pause stream warning {chat_id}: "
+                f"{type(pause_error).__name__}: {pause_error}"
+            )
 
         old_song = current_songs.pop(chat_id, None)
 
@@ -1615,6 +1796,7 @@ async def skip_action(chat_id):
 
 
 @auto_delete_command
+@admin_only
 async def skip_command(client, message):
     try:
         ok, result = await skip_action(message.chat.id)
@@ -1653,10 +1835,15 @@ async def stop_action(chat_id):
             old_song.clear()
             del old_song
 
+        # /stop और /end केवल Music रोकें; Assistant VC में जुड़ा रहेगा।
+        # पूरा Voice Chat केवल /endvc से बंद होगा।
         try:
-            await pause_voice_stream(chat_id)
+            await calls.pause_stream(chat_id)
         except Exception as error:
-            print(f"⚠️ Stop pause warning {chat_id}: {error}")
+            print(
+                f"⚠️ Stop pause stream warning {chat_id}: "
+                f"{type(error).__name__}: {error}"
+            )
 
         memory_cleanup(
             chat_id,
@@ -1670,6 +1857,7 @@ async def stop_action(chat_id):
 
 
 @auto_delete_command
+@admin_only
 async def stop_command(client, message):
     try:
         ok, result = await stop_action(message.chat.id)
@@ -1692,6 +1880,7 @@ async def stop_command(client, message):
 # ==================================================
 
 @auto_delete_command
+@admin_only
 async def end_command(client, message):
     try:
         ok, result = await stop_action(message.chat.id)
@@ -1714,6 +1903,7 @@ async def end_command(client, message):
 # ==================================================
 
 @auto_delete_command
+@admin_only
 async def loop_command(client, message):
     chat_id = message.chat.id
 
@@ -1739,6 +1929,7 @@ async def loop_command(client, message):
 # ==================================================
 
 @auto_delete_command
+@admin_only
 async def queue_command(client, message):
     chat_id = message.chat.id
 
@@ -1869,6 +2060,16 @@ async def music_callback(client, callback_query):
     if callback_query.message.chat.id != target_chat:
         await callback_query.answer(
             "यह बटन दूसरे ग्रुप का है।",
+            show_alert=True
+        )
+        return
+
+    if not await is_group_admin(
+        target_chat,
+        getattr(getattr(callback_query, "from_user", None), "id", None)
+    ):
+        await callback_query.answer(
+            "⛔ Music Controls केवल Group Admin चला सकते हैं।",
             show_alert=True
         )
         return
@@ -2010,7 +2211,7 @@ async def register_bot_commands():
 # ==================================================
 
 async def main():
-    global bot, user, calls
+    global bot, user, calls, USER_SESSION_ID
 
     print("🤖 PANDEY MUSIC BOT Starting...")
 
@@ -2060,6 +2261,7 @@ async def main():
         print("✅ User Session Started")
 
         me = await user.get_me()
+        USER_SESSION_ID = me.id
 
         print(f"👤 Account: {me.first_name}")
 
@@ -2091,7 +2293,10 @@ async def main():
         print("✅ Voice Chat Participant Notifications Enabled")
         print("✅ VC Join/Leave Auto Delete: 5 Seconds")
         print("✅ Non-Blocking Command Auto Delete Enabled")
-        print("✅ Voice Chat Auto-Start Enabled")
+        print("✅ Voice Chat Auto-Start Enabled (PyTgCalls auto_start=True)")
+        print("✅ VC End Queue/Task Cleanup Enabled")
+        print("✅ Per-Group VC Generation Guard Enabled")
+        print("✅ Admin-Only Music Controls Enabled (/play remains public)")
         print("✅ Complete Voice Chat End Enabled")
         print("✅ Next Song Audio Preload Enabled")
 
@@ -2142,7 +2347,8 @@ async def main():
         stop_in_progress.clear()
         vc_missing_chats.clear()
         loop_enabled.clear()
-        preload_retry_songs.clear()
+        chat_generation.clear()
+        stream_started_at.clear()
 
         for task in list(preload_tasks.values()):
             if not task.done():
