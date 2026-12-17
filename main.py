@@ -63,8 +63,8 @@ if not API_ID_TEXT.isdigit() or not API_HASH or not BOT_TOKEN:
 
 API_ID = int(API_ID_TEXT)
 
-BOT_TITLE = "🎵 SNATANI MUSIC BOT"
-POWERED_BY = "👑 POWERED BY SNATANI MUSIC BOT"
+BOT_TITLE = "🎵 Pandey Music Bot"
+POWERED_BY = "👑 Powered by @The_PANDEY_G"
 
 
 # ==================================================
@@ -1437,7 +1437,7 @@ async def restart_command(client, message):
 
     try:
         status_message = await message.reply_text(
-            "Snatani Music Bot restarting"
+            "Pandey Music Bot restarting"
         )
 
         save_restart_status(
@@ -1475,7 +1475,7 @@ async def restart_command(client, message):
 
         try:
             await status_message.edit_text(
-                "Snatani Music Bot restart failed"
+                "Pandey Music Bot restart failed"
             )
         except Exception as edit_error:
             print(
@@ -1493,7 +1493,7 @@ async def restart_command(client, message):
 
         try:
             await status_message.edit_text(
-                "Snatani Music Bot restart failed"
+                "Pandey Music Bot restart failed"
             )
         except Exception as edit_error:
             print(
@@ -1651,7 +1651,7 @@ async def music_callback(client, callback_query):
 
 async def register_bot_commands():
     commands = [
-        BotCommand("start", "Start Snatani Music Bot"),
+        BotCommand("start", "Start Pandey Music Bot"),
         BotCommand("play", "Play a YouTube song"),
         BotCommand("pause", "Pause current song"),
         BotCommand("resume", "Resume current song"),
@@ -1684,10 +1684,10 @@ async def register_bot_commands():
 async def main():
     global bot, user, calls, USER_SESSION_ID
 
-    print("🤖 SNATANI MUSIC BOT Starting...")
+    print("🤖 PANDEY MUSIC BOT Starting...")
 
     bot = Client(
-        "SnataniMusicBot",
+        "PandeyMusicBot",
         api_id=API_ID,
         api_hash=API_HASH,
         bot_token=BOT_TOKEN
@@ -1722,7 +1722,7 @@ async def main():
         await register_bot_commands()
 
         await update_restart_status(
-            "Snatani Music Bot restart successful"
+            "Pandey Music Bot restart successful"
         )
 
         await user.start()
@@ -1785,8 +1785,8 @@ async def main():
             )
         )
 
-        print("🎵 SNATANI MUSIC BOT ONLINE!")
-        print("👑 POWERED BY SNATANI MUSIC BOT")
+        print("🎵 PANDEY MUSIC BOT ONLINE!")
+        print("👑 Powered by @The_PANDEY_G")
         print("🌐 Multi-Group Queue Enabled!")
 
         await asyncio.Event().wait()
