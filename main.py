@@ -86,6 +86,7 @@ skip_in_progress = set()
 stop_in_progress = set()
 
 vc_missing_chats = set()
+intentional_vc_leaves = set()
 
 # Every VC end/restart changes this generation. Old extraction/playback work
 # is not allowed to start audio in a newer or ended VC session.
@@ -285,6 +286,7 @@ async def cleanup_chat_after_vc_end(chat_id, reason="voice_chat_ended"):
     stream_started_at.pop(chat_id, None)
     loop_enabled.discard(chat_id)
     vc_missing_chats.add(chat_id)
+    intentional_vc_leaves.discard(chat_id)
 
     print(
         f"🧹 VC STATE RESET | Chat={chat_id} | "
@@ -299,6 +301,7 @@ async def leave_assistant_from_vc(chat_id, reason="idle"):
         vc_missing_chats.add(chat_id)
         return
 
+    intentional_vc_leaves.add(chat_id)
     try:
         await calls.leave_call(chat_id)
         print(f"👋 ASSISTANT LEFT VC | Chat={chat_id} | Reason={reason}")
@@ -385,8 +388,22 @@ async def voice_participant_handler(_, update):
 
         if USER_SESSION_ID and user_id == USER_SESSION_ID:
             if "LEFT" in action_name or "KICK" in action_name:
-                await assistant_left_voice_chat(chat_id)
+                if chat_id in intentional_vc_leaves:
+                    intentional_vc_leaves.discard(chat_id)
+                    print(
+                        f"ℹ️ INTENTIONAL VC LEAVE CONFIRMED | Chat={chat_id}"
+                    )
+                else:
+                    await assistant_left_voice_chat(chat_id)
             elif "JOIN" in action_name:
+                async def expire_intentional_leave_marker(target_chat):
+                    await asyncio.sleep(15)
+                    intentional_vc_leaves.discard(target_chat)
+
+                if chat_id in intentional_vc_leaves:
+                    asyncio.create_task(
+                        expire_intentional_leave_marker(chat_id)
+                    )
                 vc_missing_chats.discard(chat_id)
                 if queues.get(chat_id) and chat_id not in current_songs:
                     asyncio.create_task(play_next(chat_id))
@@ -875,6 +892,21 @@ async def play_next(chat_id):
     generation_changed = False
 
     try:
+        # If a song is currently active (for example, /skip was used),
+        # leave the VC while preparing the replacement track. calls.play()
+        # reconnects to the still-running Telegram voice chat when ready.
+        previous_song = current_songs.pop(chat_id, None)
+        if previous_song is not None:
+            stop_progress_updater(chat_id)
+            watchdog = audio_watchdog_tasks.pop(chat_id, None)
+            if watchdog and not watchdog.done():
+                watchdog.cancel()
+            await leave_assistant_from_vc(
+                chat_id, reason="song_transition"
+            )
+            if isinstance(previous_song, dict):
+                previous_song.clear()
+
         while queues.get(chat_id):
             if chat_generation[chat_id] != generation:
                 generation_changed = True
@@ -1061,6 +1093,9 @@ async def stream_ended_handler(_, update: StreamEnded):
     )
 
     if queues.get(chat_id):
+        await leave_assistant_from_vc(
+            chat_id, reason="automatic_song_transition"
+        )
         await play_next(chat_id)
 
     else:
@@ -1923,6 +1958,7 @@ async def main():
         skip_in_progress.clear()
         stop_in_progress.clear()
         vc_missing_chats.clear()
+        intentional_vc_leaves.clear()
         loop_enabled.clear()
         chat_generation.clear()
         stream_started_at.clear()
