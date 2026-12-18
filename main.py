@@ -64,8 +64,8 @@ if not API_ID_TEXT.isdigit() or not API_HASH or not BOT_TOKEN:
 
 API_ID = int(API_ID_TEXT)
 
-BOT_TITLE = "🎵 SNATANI MUSIC BOT"
-POWERED_BY = "👑 POWERED BY SNATANI MUSIC BOT"
+BOT_TITLE = "🎵 PANDEY MUSIC BOT"
+POWERED_BY = "👑 POWERED BY @The_PANDEY_G"
 
 
 # ==================================================
@@ -94,6 +94,7 @@ USER_SESSION_ID = None
 
 stream_started_at = {}
 progress_tasks = {}
+audio_watchdog_tasks = {}
 
 
 http = requests.Session()
@@ -797,6 +798,43 @@ async def _resume_pending_queue(chat_id):
         await play_next(chat_id)
 
 
+async def audio_unmute_watchdog(chat_id):
+    """Keep an active, unpaused stream unmuted if Telegram/PyTgCalls mutes it."""
+    try:
+        while chat_id in current_songs:
+            await asyncio.sleep(12)
+            song = current_songs.get(chat_id)
+            if not song:
+                break
+            if song.get("paused_at") or chat_id in stop_in_progress:
+                continue
+            try:
+                result = await calls.unmute_stream(chat_id)
+                print(
+                    f"🔊 AUDIO WATCHDOG | Chat={chat_id} | "
+                    f"Unmute={result}"
+                )
+            except Exception as error:
+                print(
+                    f"⚠️ AUDIO WATCHDOG WARNING | Chat={chat_id} | "
+                    f"{type(error).__name__}: {error}"
+                )
+    except asyncio.CancelledError:
+        raise
+    finally:
+        if audio_watchdog_tasks.get(chat_id) is asyncio.current_task():
+            audio_watchdog_tasks.pop(chat_id, None)
+
+
+def start_audio_watchdog(chat_id):
+    task = audio_watchdog_tasks.get(chat_id)
+    if task and not task.done():
+        return
+    audio_watchdog_tasks[chat_id] = asyncio.create_task(
+        audio_unmute_watchdog(chat_id)
+    )
+
+
 async def play_next(chat_id):
     if chat_id in playback_starting:
         return False
@@ -858,6 +896,7 @@ async def play_next(chat_id):
                         return False
 
                     current_songs[chat_id] = song
+                    start_audio_watchdog(chat_id)
                     stream_started_at[chat_id] = time.monotonic()
                     song["started_monotonic"] = stream_started_at[chat_id]
                     song["elapsed_before_pause"] = 0
@@ -1187,6 +1226,10 @@ async def resume_action(chat_id):
         return False, "अभी कोई गाना नहीं चल रहा है।"
 
     await calls.resume_stream(chat_id)
+    try:
+        await calls.unmute_stream(chat_id)
+    except Exception as unmute_error:
+        print(f"⚠️ Resume unmute warning {chat_id}: {unmute_error}")
     song = current_songs[chat_id]
     paused_at = song.get("paused_at")
     if paused_at:
@@ -1453,7 +1496,7 @@ async def restart_command(client, message):
 
     try:
         status_message = await message.reply_text(
-            "Snatani Music Bot restarting"
+            "Pandey Music Bot restarting"
         )
 
         save_restart_status(
@@ -1491,7 +1534,7 @@ async def restart_command(client, message):
 
         try:
             await status_message.edit_text(
-                "Snatani Music Bot restart failed"
+                "Pandey Music Bot restart failed"
             )
         except Exception as edit_error:
             print(
@@ -1509,7 +1552,7 @@ async def restart_command(client, message):
 
         try:
             await status_message.edit_text(
-                "Snatani Music Bot restart failed"
+                "Pandey Music Bot restart failed"
             )
         except Exception as edit_error:
             print(
@@ -1528,29 +1571,18 @@ async def music_callback(client, callback_query):
     data = callback_query.data.split(":")
 
     if len(data) != 3:
-        await callback_query.answer(
-            "Invalid Button",
-            show_alert=True
-        )
+        await callback_query.answer("Invalid Button", show_alert=True)
         return
 
     _, action, target_chat = data
-
     try:
         target_chat = int(target_chat)
-
     except ValueError:
-        await callback_query.answer(
-            "Invalid Chat",
-            show_alert=True
-        )
+        await callback_query.answer("Invalid Chat", show_alert=True)
         return
 
     if callback_query.message.chat.id != target_chat:
-        await callback_query.answer(
-            "यह बटन दूसरे ग्रुप का है।",
-            show_alert=True
-        )
+        await callback_query.answer("यह बटन दूसरे ग्रुप का है।", show_alert=True)
         return
 
     if not await is_group_admin(
@@ -1563,84 +1595,79 @@ async def music_callback(client, callback_query):
         )
         return
 
+    labels = {
+        "pause": "Pause", "resume": "Resume", "skip": "Skip",
+        "stop": "Stop", "end": "End", "loop": "Loop",
+        "queue": "Queue", "refresh": "Refresh"
+    }
+    label = labels.get(action, "Button")
+    status_message = None
+
     try:
+        await callback_query.answer("⏳ प्रक्रिया शुरू...")
+        status_message = await callback_query.message.reply_text(
+            bot_header() + f"⏳ <b>{label} प्रक्रिया में है...</b>"
+        )
+
         if action == "pause":
             ok, result = await pause_action(target_chat)
-
         elif action == "resume":
             ok, result = await resume_action(target_chat)
-
         elif action == "skip":
             ok, result = await skip_action(target_chat)
-
         elif action == "stop":
             ok, result = await stop_action(target_chat)
-
         elif action == "end":
             ok, result = await stop_action(target_chat)
-
         elif action == "loop":
             if target_chat in loop_enabled:
                 loop_enabled.discard(target_chat)
                 ok, result = True, "🔁 Loop बंद कर दिया गया।"
-
             else:
                 loop_enabled.add(target_chat)
                 ok, result = True, "🔁 Loop चालू है।"
-
         elif action in ("queue", "refresh"):
+            ok, result = True, "Queue अपडेट हो गई।"
             await callback_query.message.edit_text(
                 queue_text(target_chat),
                 reply_markup=music_keyboard(target_chat),
                 disable_web_page_preview=True
             )
-
-            await callback_query.answer(
-                "📋 Queue Updated"
-            )
-            return
-
         else:
-            await callback_query.answer(
-                "Unknown Button",
-                show_alert=True
-            )
+            await status_message.edit_text(bot_header() + "❌ Unknown Button")
             return
 
-        await callback_query.answer(result)
+        if ok:
+            final_status = bot_header() + f"✅ <b>{label} — हो गया।</b>\n{safe_text(result)}"
+        else:
+            final_status = bot_header() + f"⚠️ <b>{label} पूरा नहीं हुआ।</b>\n{safe_text(result)}"
+
+        if status_message:
+            await status_message.edit_text(final_status)
 
         if action in ("stop", "end"):
             await callback_query.message.edit_text(
-                bot_header()
-                + "⏹️ <b>PLAYBACK ENDED</b>\n"
-                + "📭 Queue साफ कर दी गई है।",
+                bot_header() + "⏹️ <b>PLAYBACK ENDED</b>\n📭 Queue साफ कर दी गई है।",
                 reply_markup=None
             )
-
         elif action == "skip":
             current = current_songs.get(target_chat)
-
             if current:
                 await callback_query.message.edit_text(
                     now_playing_text(current),
                     reply_markup=music_keyboard(target_chat)
                 )
-
             else:
                 await callback_query.message.edit_text(
-                    bot_header() + result,
-                    reply_markup=None
+                    bot_header() + safe_text(result), reply_markup=None
                 )
-
         elif action in ("pause", "resume", "loop"):
             current = current_songs.get(target_chat)
-
             if current:
                 await callback_query.message.edit_text(
                     now_playing_text(current),
                     reply_markup=music_keyboard(target_chat)
                 )
-
             elif action == "loop":
                 await callback_query.message.edit_text(
                     queue_text(target_chat),
@@ -1651,12 +1678,15 @@ async def music_callback(client, callback_query):
     except Exception as error:
         print(f"❌ CALLBACK ERROR: {error}")
         traceback.print_exc()
-
+        if status_message:
+            try:
+                await status_message.edit_text(
+                    bot_header() + f"❌ <b>{label} पूरा नहीं हुआ।</b>"
+                )
+            except Exception:
+                pass
         try:
-            await callback_query.answer(
-                "❌ Action पूरा नहीं हुआ।",
-                show_alert=True
-            )
+            await callback_query.answer("❌ Action पूरा नहीं हुआ।", show_alert=True)
         except Exception:
             pass
 
@@ -1667,7 +1697,7 @@ async def music_callback(client, callback_query):
 
 async def register_bot_commands():
     commands = [
-        BotCommand("start", "Start Snatani Music Bot"),
+        BotCommand("start", "Start Pandey Music Bot"),
         BotCommand("play", "Play a YouTube song"),
         BotCommand("pause", "Pause current song"),
         BotCommand("resume", "Resume current song"),
@@ -1693,6 +1723,36 @@ async def register_bot_commands():
     print("✅ All Group Chats Commands Menu Updated")
 
 
+async def run_command_with_status(client, message, callback, command_name):
+    """Show a group-visible processing message and edit it on completion."""
+    try:
+        status = await message.reply_text(
+            bot_header() + f"⏳ <b>/{safe_text(command_name)} प्रक्रिया में है...</b>"
+        )
+    except Exception as error:
+        print(f"⚠️ COMMAND STATUS MESSAGE FAILED /{command_name}: {error}")
+        return await callback(client, message)
+
+    try:
+        result = await callback(client, message)
+        try:
+            await status.edit_text(
+                bot_header() + f"✅ <b>/{safe_text(command_name)} — हो गया।</b>"
+            )
+        except Exception as edit_error:
+            print(f"⚠️ COMMAND STATUS UPDATE FAILED /{command_name}: {edit_error}")
+        return result
+    except Exception as error:
+        print(f"❌ COMMAND PROCESS FAILED /{command_name}: {error}")
+        try:
+            await status.edit_text(
+                bot_header() + f"❌ <b>/{safe_text(command_name)} पूरा नहीं हुआ।</b>"
+            )
+        except Exception:
+            pass
+        raise
+
+
 # ==================================================
 # MAIN
 # ==================================================
@@ -1700,7 +1760,7 @@ async def register_bot_commands():
 async def main():
     global bot, user, calls, USER_SESSION_ID
 
-    print("🤖 SNATANI MUSIC BOT Starting...")
+    print("🤖 PANDEY MUSIC BOT Starting...")
 
     bot = Client(
         "SnataniMusicBot",
@@ -1783,9 +1843,16 @@ async def main():
         print("✅ Song Duration / Progress Updates Enabled")
 
         for command_name, callback in handlers:
+            async def command_status_handler(client, message, _callback=callback, _name=command_name):
+                if _name == "restart":
+                    return await _callback(client, message)
+                return await run_command_with_status(
+                    client, message, _callback, _name
+                )
+
             bot.add_handler(
                 MessageHandler(
-                    callback,
+                    command_status_handler,
                     filters.command(command_name)
                 )
             )
@@ -1802,11 +1869,11 @@ async def main():
         # Mark restart successful only after both Telegram clients,
         # PyTgCalls, and all command handlers are ready.
         await update_restart_status(
-            "Snatani Music Bot restart successful"
+            "Pandey Music Bot restart successful"
         )
 
-        print("🎵 SNATANI MUSIC BOT ONLINE!")
-        print("👑 POWERED BY SNATANI MUSIC BOT")
+        print("🎵 PANDEY MUSIC BOT ONLINE!")
+        print("👑 POWERED BY @The_PANDEY_G")
         print("🌐 Multi-Group Queue Enabled!")
 
         await asyncio.Event().wait()
@@ -1842,6 +1909,11 @@ async def main():
             if not task.done():
                 task.cancel()
         progress_tasks.clear()
+
+        for task in list(audio_watchdog_tasks.values()):
+            if not task.done():
+                task.cancel()
+        audio_watchdog_tasks.clear()
 
         try:
             if user and user.is_connected:
