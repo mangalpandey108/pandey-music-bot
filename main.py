@@ -375,6 +375,12 @@ async def voice_participant_handler(_, update):
 # ==================================================
 
 def bot_header():
+    # सामान्य बॉट संदेशों में Powered By नहीं दिखेगा।
+    return f"<b>{BOT_TITLE}</b>\n━━━━━━━━━━━━━━━━━━\n"
+
+
+def process_header():
+    # Powered By केवल कमांड/बटन की प्रक्रिया वाले संदेशों में।
     return (
         f"<b>{BOT_TITLE}</b>\n"
         f"<i>{POWERED_BY}</i>\n"
@@ -809,7 +815,7 @@ async def audio_unmute_watchdog(chat_id):
             if song.get("paused_at") or chat_id in stop_in_progress:
                 continue
             try:
-                result = await calls.unmute_stream(chat_id)
+                result = await calls.unmute(chat_id)
                 print(
                     f"🔊 AUDIO WATCHDOG | Chat={chat_id} | "
                     f"Unmute={result}"
@@ -879,7 +885,7 @@ async def play_next(chat_id):
                     # Telegram participant mute permission and stream mute state
                     # are separate; do not let an unmute failure hide playback.
                     try:
-                        unmute_result = await calls.unmute_stream(chat_id)
+                        unmute_result = await calls.unmute(chat_id)
                         print(
                             f"🔊 Outgoing stream unmute requested: "
                             f"Chat={chat_id} | Result={unmute_result}"
@@ -1084,37 +1090,20 @@ async def play_command(client, message):
         return
 
     query = " ".join(message.command[1:])
-
     requester = requester_name(message)
+    requester_id = message.from_user.id if message.from_user else None
 
-    requester_id = (
-        message.from_user.id
-        if message.from_user else None
-    )
-
-    status = await message.reply_text(
-        bot_header() + "🔎 गाना खोज रहा हूँ..."
-    )
-
+    # /play के दौरान कोई Searching/Audio Extracting notification नहीं भेजना।
     try:
-        song = await asyncio.to_thread(
-            search_youtube,
-            query
-        )
-
+        song = await asyncio.to_thread(search_youtube, query)
         if not song:
-            await status.edit_text(
-                bot_header() + "❌ कोई गाना नहीं मिला।"
-            )
+            await message.reply_text(bot_header() + "❌ कोई गाना नहीं मिला।")
             return
 
         chat_id = message.chat.id
-
         song["requester"] = requester
         song["requester_id"] = requester_id
-
         queues[chat_id].append(song)
-
         position = len(queues[chat_id])
 
         if (
@@ -1122,52 +1111,37 @@ async def play_command(client, message):
             or chat_id in playback_starting
             or chat_id in skip_in_progress
         ):
-            await status.edit_text(
+            await message.reply_text(
                 bot_header()
                 + "✅ <b>QUEUE में जोड़ा गया</b>\n\n"
                 + f"🎶 {safe_text(song['title'])}\n"
-                + f"👤 Requested By: "
-                + requester_link(requester_id, requester)
+                + f"👤 Requested By: {requester_link(requester_id, requester)}"
                 + f"\n🔢 Queue Position: {position}",
                 reply_markup=music_keyboard(chat_id)
             )
             return
 
-        await status.edit_text(
-            bot_header() + "⚡ Audio तैयार किया जा रहा है..."
-        )
-
+        # Extraction/playback silently runs; Now Playing is posted by play_next.
         success = await play_next(chat_id)
-
-        if success:
-            try:
-                await status.delete()
-            except Exception:
-                pass
-
-        else:
+        if not success:
             if chat_id in vc_missing_chats:
-                await status.edit_text(
+                await message.reply_text(
                     bot_header()
                     + "⚠️ <b>Voice Chat चालू नहीं है।</b>\n\n"
                     + "पहले Telegram में Voice Chat manually शुरू करें। "
-                    + "फिर /play दोबारा भेजें। गाना Queue में सुरक्षित है।"
+                    + "गाना Queue में सुरक्षित है।"
                 )
-
             else:
-                await status.edit_text(
-                    bot_header()
-                    + "❌ गाना शुरू नहीं हो पाया।"
+                await message.reply_text(
+                    bot_header() + "❌ गाना शुरू नहीं हो पाया।"
                 )
 
     except Exception as error:
         print(f"❌ PLAY COMMAND ERROR: {error}")
         traceback.print_exc()
-
         try:
-            await status.edit_text(
-                bot_header()
-                + "❌ गाना खोजने या चलाने में समस्या हुई।"
+            await message.reply_text(
+                bot_header() + "❌ गाना खोजने या चलाने में समस्या हुई।"
             )
         except Exception:
             pass
@@ -1227,7 +1201,7 @@ async def resume_action(chat_id):
 
     await calls.resume_stream(chat_id)
     try:
-        await calls.unmute_stream(chat_id)
+        await calls.unmute(chat_id)
     except Exception as unmute_error:
         print(f"⚠️ Resume unmute warning {chat_id}: {unmute_error}")
     song = current_songs[chat_id]
@@ -1606,7 +1580,7 @@ async def music_callback(client, callback_query):
     try:
         await callback_query.answer("⏳ प्रक्रिया शुरू...")
         status_message = await callback_query.message.reply_text(
-            bot_header() + f"⏳ <b>{label} प्रक्रिया में है...</b>"
+            process_header() + f"⏳ <b>{label} प्रक्रिया में है...</b>"
         )
 
         if action == "pause":
@@ -1638,9 +1612,9 @@ async def music_callback(client, callback_query):
             return
 
         if ok:
-            final_status = bot_header() + f"✅ <b>{label} — हो गया।</b>\n{safe_text(result)}"
+            final_status = process_header() + f"✅ <b>{label} — हो गया।</b>\n{safe_text(result)}"
         else:
-            final_status = bot_header() + f"⚠️ <b>{label} पूरा नहीं हुआ।</b>\n{safe_text(result)}"
+            final_status = process_header() + f"⚠️ <b>{label} पूरा नहीं हुआ।</b>\n{safe_text(result)}"
 
         if status_message:
             await status_message.edit_text(final_status)
@@ -1681,7 +1655,7 @@ async def music_callback(client, callback_query):
         if status_message:
             try:
                 await status_message.edit_text(
-                    bot_header() + f"❌ <b>{label} पूरा नहीं हुआ।</b>"
+                    process_header() + f"❌ <b>{label} पूरा नहीं हुआ।</b>"
                 )
             except Exception:
                 pass
@@ -1727,7 +1701,7 @@ async def run_command_with_status(client, message, callback, command_name):
     """Show a group-visible processing message and edit it on completion."""
     try:
         status = await message.reply_text(
-            bot_header() + f"⏳ <b>/{safe_text(command_name)} प्रक्रिया में है...</b>"
+            process_header() + f"⏳ <b>/{safe_text(command_name)} प्रक्रिया में है...</b>"
         )
     except Exception as error:
         print(f"⚠️ COMMAND STATUS MESSAGE FAILED /{command_name}: {error}")
@@ -1737,7 +1711,7 @@ async def run_command_with_status(client, message, callback, command_name):
         result = await callback(client, message)
         try:
             await status.edit_text(
-                bot_header() + f"✅ <b>/{safe_text(command_name)} — हो गया।</b>"
+                process_header() + f"✅ <b>/{safe_text(command_name)} — हो गया।</b>"
             )
         except Exception as edit_error:
             print(f"⚠️ COMMAND STATUS UPDATE FAILED /{command_name}: {edit_error}")
@@ -1746,7 +1720,7 @@ async def run_command_with_status(client, message, callback, command_name):
         print(f"❌ COMMAND PROCESS FAILED /{command_name}: {error}")
         try:
             await status.edit_text(
-                bot_header() + f"❌ <b>/{safe_text(command_name)} पूरा नहीं हुआ।</b>"
+                process_header() + f"❌ <b>/{safe_text(command_name)} पूरा नहीं हुआ।</b>"
             )
         except Exception:
             pass
@@ -1844,7 +1818,7 @@ async def main():
 
         for command_name, callback in handlers:
             async def command_status_handler(client, message, _callback=callback, _name=command_name):
-                if _name == "restart":
+                if _name in ("restart", "play"):
                     return await _callback(client, message)
                 return await run_command_with_status(
                     client, message, _callback, _name
