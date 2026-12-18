@@ -596,7 +596,7 @@ def now_playing_text(song):
 
     status = "Paused" if song.get("paused_at") else "Playing"
     return (
-        bot_header()
+        process_header()
         + "🎶 <b>NOW PLAYING</b>\n\n"
         + f"🎧 <b>{safe_text(song['title'])}</b>\n"
         + f"👤 <b>Requested By:</b> "
@@ -1094,12 +1094,13 @@ async def play_command(client, message):
     requester_id = message.from_user.id if message.from_user else None
     process_message = None
 
-    async def update_play_process(text):
+    async def update_play_process(text, reply_markup=None):
         nonlocal process_message
         try:
             if process_message:
                 await process_message.edit_text(
                     process_header() + text,
+                    reply_markup=reply_markup,
                     disable_web_page_preview=True
                 )
         except Exception as edit_error:
@@ -1149,9 +1150,11 @@ async def play_command(client, message):
                 "⏳ <b>गाना Queue में जोड़ा जा रहा है...</b>"
             )
             await update_play_process(
-                "✅ <b>Queue में जोड़ना — हो गया।</b>\n\n"
-                + f"🎶 {safe_text(song['title'])}\n"
-                + f"🔢 Queue Position: {position}"
+                "✅ <b>QUEUE में जोड़ा गया</b>\n\n"
+                + f"🎶 <b>{safe_text(song['title'])}</b>\n"
+                + f"🔢 Queue Position: {position}\n"
+                + "🎛️ Music Control के लिए नीचे बटन इस्तेमाल करें।",
+                reply_markup=music_keyboard(chat_id)
             )
             return
 
