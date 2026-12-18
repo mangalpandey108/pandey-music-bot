@@ -6,6 +6,7 @@ import json
 import requests
 import yt_dlp
 import gc
+import sqlite3
 
 from pathlib import Path
 from collections import defaultdict, deque
@@ -63,8 +64,8 @@ if not API_ID_TEXT.isdigit() or not API_HASH or not BOT_TOKEN:
 
 API_ID = int(API_ID_TEXT)
 
-BOT_TITLE = "🎵 Pandey Music Bot"
-POWERED_BY = "👑 Powered by @The_PANDEY_G"
+BOT_TITLE = "🎵 SNATANI MUSIC BOT"
+POWERED_BY = "👑 POWERED BY SNATANI MUSIC BOT"
 
 
 # ==================================================
@@ -836,6 +837,21 @@ async def play_next(chat_id):
                         config=GroupCallConfig(auto_start=False)
                     )
 
+                    # Explicitly unmute the outgoing PyTgCalls stream.
+                    # Telegram participant mute permission and stream mute state
+                    # are separate; do not let an unmute failure hide playback.
+                    try:
+                        unmute_result = await calls.unmute_stream(chat_id)
+                        print(
+                            f"🔊 Outgoing stream unmute requested: "
+                            f"Chat={chat_id} | Result={unmute_result}"
+                        )
+                    except Exception as unmute_error:
+                        print(
+                            f"⚠️ Stream unmute warning: "
+                            f"Chat={chat_id} | {unmute_error}"
+                        )
+
                     if chat_generation[chat_id] != generation:
                         generation_changed = True
                         song.clear()
@@ -1437,7 +1453,7 @@ async def restart_command(client, message):
 
     try:
         status_message = await message.reply_text(
-            "Pandey Music Bot restarting"
+            "Snatani Music Bot restarting"
         )
 
         save_restart_status(
@@ -1475,7 +1491,7 @@ async def restart_command(client, message):
 
         try:
             await status_message.edit_text(
-                "Pandey Music Bot restart failed"
+                "Snatani Music Bot restart failed"
             )
         except Exception as edit_error:
             print(
@@ -1493,7 +1509,7 @@ async def restart_command(client, message):
 
         try:
             await status_message.edit_text(
-                "Pandey Music Bot restart failed"
+                "Snatani Music Bot restart failed"
             )
         except Exception as edit_error:
             print(
@@ -1651,7 +1667,7 @@ async def music_callback(client, callback_query):
 
 async def register_bot_commands():
     commands = [
-        BotCommand("start", "Start Pandey Music Bot"),
+        BotCommand("start", "Start Snatani Music Bot"),
         BotCommand("play", "Play a YouTube song"),
         BotCommand("pause", "Pause current song"),
         BotCommand("resume", "Resume current song"),
@@ -1684,19 +1700,21 @@ async def register_bot_commands():
 async def main():
     global bot, user, calls, USER_SESSION_ID
 
-    print("🤖 PANDEY MUSIC BOT Starting...")
+    print("🤖 SNATANI MUSIC BOT Starting...")
 
     bot = Client(
-        "PandeyMusicBot",
+        "SnataniMusicBot",
         api_id=API_ID,
         api_hash=API_HASH,
-        bot_token=BOT_TOKEN
+        bot_token=BOT_TOKEN,
+        workdir=str(BASE_DIR)
     )
 
     user = Client(
         "UserSession",
         api_id=API_ID,
-        api_hash=API_HASH
+        api_hash=API_HASH,
+        workdir=str(BASE_DIR)
     )
 
     calls = PyTgCalls(user)
@@ -1720,10 +1738,6 @@ async def main():
         print("✅ Bot Started")
 
         await register_bot_commands()
-
-        await update_restart_status(
-            "Pandey Music Bot restart successful"
-        )
 
         await user.start()
 
@@ -1785,8 +1799,14 @@ async def main():
             )
         )
 
-        print("🎵 PANDEY MUSIC BOT ONLINE!")
-        print("👑 Powered by @The_PANDEY_G")
+        # Mark restart successful only after both Telegram clients,
+        # PyTgCalls, and all command handlers are ready.
+        await update_restart_status(
+            "Snatani Music Bot restart successful"
+        )
+
+        print("🎵 SNATANI MUSIC BOT ONLINE!")
+        print("👑 POWERED BY SNATANI MUSIC BOT")
         print("🌐 Multi-Group Queue Enabled!")
 
         await asyncio.Event().wait()
@@ -1859,6 +1879,19 @@ async def run_forever():
             await main()
 
             print("⚠️ Bot unexpectedly stopped.")
+
+        except sqlite3.DatabaseError as error:
+            print(
+                "❌ SESSION DATABASE ERROR: "
+                f"{type(error).__name__}: {error}"
+            )
+            print(
+                "🛑 Auto-restart रोक दिया गया है। "
+                "UserSession.session सही Pyrogram session file है या नहीं, "
+                "जाँचें। पुरानी file का backup लेकर ही replace करें।"
+            )
+            traceback.print_exc()
+            break
 
         except Exception as error:
             print(
