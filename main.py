@@ -286,13 +286,56 @@ async def cleanup_chat_after_vc_end(chat_id, reason="voice_chat_ended"):
     stream_started_at.pop(chat_id, None)
     loop_enabled.discard(chat_id)
     vc_missing_chats.add(chat_id)
-    intentional_vc_leaves.discard(chat_id)
+
+    # Telegram can end and silently recreate a group call. Release the old
+    # PyTgCalls/NTgCalls session so the next /play cannot reuse stale state.
+    await reset_stale_call_state(chat_id, reason=reason)
 
     print(
         f"🧹 VC STATE RESET | Chat={chat_id} | "
         f"Generation={chat_generation[chat_id]} | Reason={reason}"
     )
     memory_cleanup(chat_id, reason=reason)
+
+
+async def reset_stale_call_state(chat_id, reason="voice_chat_reset"):
+    """Clear PyTgCalls' old per-chat session after Telegram ends a VC."""
+    if not calls:
+        vc_missing_chats.add(chat_id)
+        return
+
+    intentional_vc_leaves.add(chat_id)
+    try:
+        await calls.leave_call(chat_id)
+        print(
+            f"🧹 PYTGCALLS SESSION RESET | Chat={chat_id} | "
+            f"Reason={reason}"
+        )
+    except Exception as error:
+        error_name = type(error).__name__.upper()
+        error_text = str(error).upper()
+        expected = (
+            "CONNECTIONNOTFOUND", "NOTINCALL", "NOACTIVECALL",
+            "GROUPCALLNOTFOUND", "NO_ACTIVE_GROUP_CALL",
+        )
+        if any(token in error_name or token in error_text for token in expected):
+            print(
+                f"ℹ️ OLD VC SESSION ALREADY GONE | Chat={chat_id} | "
+                f"{type(error).__name__}"
+            )
+        else:
+            print(
+                f"⚠️ PYTGCALLS RESET WARNING | Chat={chat_id} | "
+                f"{type(error).__name__}: {error}"
+            )
+    finally:
+        vc_missing_chats.add(chat_id)
+
+        async def expire_reset_marker(target_chat):
+            await asyncio.sleep(15)
+            intentional_vc_leaves.discard(target_chat)
+
+        asyncio.create_task(expire_reset_marker(chat_id))
 
 
 async def leave_assistant_from_vc(chat_id, reason="idle"):
@@ -1007,6 +1050,29 @@ async def play_next(chat_id):
                         song.clear()
                         return False
 
+                    connection_lost = (
+                        "CONNECTIONNOTFOUND" in error_name
+                        or "CONNECTION NOT FOUND" in error_text
+                    )
+
+                    if connection_lost and attempt == 0:
+                        print(
+                            f"🔄 STALE VC CONNECTION DETECTED | Chat={chat_id} | "
+                            "Resetting PyTgCalls session before retry."
+                        )
+                        await reset_stale_call_state(
+                            chat_id, reason="connection_not_found"
+                        )
+                        await asyncio.sleep(1.0)
+
+                        if chat_generation[chat_id] != generation:
+                            generation_changed = True
+                            song.clear()
+                            return False
+
+                        vc_missing_chats.discard(chat_id)
+                        continue
+
                     no_call = (
                         "NOACTIVEGROUPCALL" in error_name
                         or "GROUPCALLNOTFOUND" in error_name
@@ -1014,13 +1080,15 @@ async def play_next(chat_id):
                         or "NO_ACTIVE_GROUP_CALL" in error_text
                         or "GROUPCALL_INVALID" in error_text
                         or "GROUPCALL_FORBIDDEN" in error_text
+                        or connection_lost
                     )
                     if no_call:
                         queues[chat_id].appendleft(song)
                         vc_missing_chats.add(chat_id)
                         print(
                             f"⚠️ VC unavailable in {chat_id}; "
-                            "song retained for manual VC start."
+                            "song retained in queue. Start/restart the Telegram "
+                            "Voice Chat, then send /play again."
                         )
                         return False
 
