@@ -1127,6 +1127,24 @@ async def play_command(client, message):
             or chat_id in playback_starting
             or chat_id in skip_in_progress
         ):
+            # Adding a queued song must never remove controls from the
+            # currently playing message. Restore its full inline keyboard.
+            current_song = current_songs.get(chat_id)
+            current_status_message = (
+                current_song.get("status_message")
+                if isinstance(current_song, dict) else None
+            )
+            if current_status_message:
+                try:
+                    await current_status_message.edit_reply_markup(
+                        reply_markup=music_keyboard(chat_id)
+                    )
+                except Exception as keyboard_error:
+                    print(
+                        f"⚠️ Queue add: current music buttons restore failed "
+                        f"for {chat_id}: {keyboard_error}"
+                    )
+
             await update_play_process(
                 "⏳ <b>गाना Queue में जोड़ा जा रहा है...</b>"
             )
