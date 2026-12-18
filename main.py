@@ -293,6 +293,31 @@ async def cleanup_chat_after_vc_end(chat_id, reason="voice_chat_ended"):
     memory_cleanup(chat_id, reason=reason)
 
 
+async def leave_assistant_from_vc(chat_id, reason="idle"):
+    """Disconnect the assistant when it has no audio to play."""
+    if not calls:
+        vc_missing_chats.add(chat_id)
+        return
+
+    try:
+        await calls.leave_call(chat_id)
+        print(f"👋 ASSISTANT LEFT VC | Chat={chat_id} | Reason={reason}")
+    except Exception as error:
+        error_name = type(error).__name__.upper()
+        error_text = str(error).upper()
+        expected = (
+            "NOTINCALL", "NOACTIVECALL", "GROUPCALLNOTFOUND",
+            "NO_ACTIVE_GROUP_CALL", "CONNECTIONNOTFOUND"
+        )
+        if not any(token in error_name or token in error_text for token in expected):
+            print(
+                f"⚠️ VC LEAVE WARNING | Chat={chat_id} | "
+                f"{type(error).__name__}: {error}"
+            )
+    finally:
+        vc_missing_chats.add(chat_id)
+
+
 async def assistant_left_voice_chat(chat_id):
     """Mark Assistant as absent while retaining queued requests for recovery."""
     chat_generation[chat_id] += 1
@@ -984,6 +1009,7 @@ async def play_next(chat_id):
                 print(f"⚠️ Playback error message failed: {notify_error}")
 
         current_songs.pop(chat_id, None)
+        await leave_assistant_from_vc(chat_id, reason="queue_finished")
         memory_cleanup(chat_id, reason="queue_finished")
         return False
 
@@ -1048,6 +1074,7 @@ async def stream_ended_handler(_, update: StreamEnded):
             print(f"⚠️ Queue end message failed: {error}")
 
     
+        await leave_assistant_from_vc(chat_id, reason="queue_empty")
         memory_cleanup(
             chat_id,
             reason="queue_empty"
@@ -1310,16 +1337,7 @@ async def skip_action(chat_id):
 
             return False, "अगला गाना शुरू नहीं हो पाया।"
 
-        # Queue खाली होने पर Assistant को VC से disconnect नहीं करना है।
-        # Current stream को pause करके Assistant को Voice Chat में रहने दें।
-        try:
-            await calls.pause_stream(chat_id)
-        except Exception as pause_error:
-            print(
-                f"⚠️ Skip pause stream warning {chat_id}: "
-                f"{type(pause_error).__name__}: {pause_error}"
-            )
-
+        # Queue खाली है, इसलिए Assistant Voice Chat छोड़ देगा।
         stop_progress_updater(chat_id)
         old_song = current_songs.pop(chat_id, None)
 
@@ -1327,12 +1345,13 @@ async def skip_action(chat_id):
             old_song.clear()
 
     
+        await leave_assistant_from_vc(chat_id, reason="skip_queue_empty")
         memory_cleanup(
             chat_id,
             reason="skip_queue_empty"
         )
 
-        return True, "📭 Queue खाली है।"
+        return True, "📭 Queue खाली है। Assistant Voice Chat से बाहर आ गया है।"
 
     finally:
         skip_in_progress.discard(chat_id)
@@ -1376,14 +1395,8 @@ async def stop_action(chat_id):
             old_song.clear()
             del old_song
 
-        # /stop और /end केवल Music रोकें; Assistant VC में जुड़ा रहेगा।
-        try:
-            await calls.pause_stream(chat_id)
-        except Exception as error:
-            print(
-                f"⚠️ Stop pause stream warning {chat_id}: "
-                f"{type(error).__name__}: {error}"
-            )
+        # Music बंद होने पर Assistant Voice Chat छोड़ देगा।
+        await leave_assistant_from_vc(chat_id, reason="stop")
 
         memory_cleanup(
             chat_id,
@@ -1845,7 +1858,7 @@ async def main():
         print("✅ All Welcome / Join / Leave / VC Notifications Removed")
         print("✅ Silent VC End Cleanup Enabled")
         print("✅ Non-Blocking Command Auto Delete Enabled")
-        print("✅ Manual Voice Chat Required (auto_start=False)")
+        print("✅ Assistant joins on playback and leaves when queue is idle")
         print("✅ Per-Group VC Generation Guard Enabled")
         print("✅ Admin-Only Music Controls Enabled (/play remains public)")
         print("✅ On-Demand Audio Extraction Enabled (No Preload)")
