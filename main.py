@@ -1092,12 +1092,28 @@ async def play_command(client, message):
     query = " ".join(message.command[1:])
     requester = requester_name(message)
     requester_id = message.from_user.id if message.from_user else None
+    process_message = None
 
-    # /play के दौरान कोई Searching/Audio Extracting notification नहीं भेजना।
+    async def update_play_process(text):
+        nonlocal process_message
+        try:
+            if process_message:
+                await process_message.edit_text(
+                    process_header() + text,
+                    disable_web_page_preview=True
+                )
+        except Exception as edit_error:
+            print(f"⚠️ PLAY PROCESS MESSAGE UPDATE: {edit_error}")
+
     try:
+        # /play process notifications are enabled: searching first.
+        process_message = await message.reply_text(
+            process_header() + "⏳ <b>YouTube पर गाना खोजा जा रहा है...</b>"
+        )
+
         song = await asyncio.to_thread(search_youtube, query)
         if not song:
-            await message.reply_text(bot_header() + "❌ कोई गाना नहीं मिला।")
+            await update_play_process("❌ <b>कोई गाना नहीं मिला।</b>")
             return
 
         chat_id = message.chat.id
@@ -1111,40 +1127,38 @@ async def play_command(client, message):
             or chat_id in playback_starting
             or chat_id in skip_in_progress
         ):
-            await message.reply_text(
-                bot_header()
-                + "✅ <b>QUEUE में जोड़ा गया</b>\n\n"
+            await update_play_process(
+                "⏳ <b>गाना Queue में जोड़ा जा रहा है...</b>"
+            )
+            await update_play_process(
+                "✅ <b>Queue में जोड़ना — हो गया।</b>\n\n"
                 + f"🎶 {safe_text(song['title'])}\n"
-                + f"👤 Requested By: {requester_link(requester_id, requester)}"
-                + f"\n🔢 Queue Position: {position}",
-                reply_markup=music_keyboard(chat_id)
+                + f"🔢 Queue Position: {position}"
             )
             return
 
-        # Extraction/playback silently runs; Now Playing is posted by play_next.
+        # Extraction is also reported in the same process message.
+        await update_play_process(
+            "⏳ <b>Audio extract हो रहा है, कृपया प्रतीक्षा करें...</b>"
+        )
         success = await play_next(chat_id)
-        if not success:
-            if chat_id in vc_missing_chats:
-                await message.reply_text(
-                    bot_header()
-                    + "⚠️ <b>Voice Chat चालू नहीं है।</b>\n\n"
-                    + "पहले Telegram में Voice Chat manually शुरू करें। "
-                    + "गाना Queue में सुरक्षित है।"
-                )
-            else:
-                await message.reply_text(
-                    bot_header() + "❌ गाना शुरू नहीं हो पाया।"
-                )
+        if success:
+            await update_play_process(
+                "✅ <b>गाना चलाने की प्रक्रिया — हो गया।</b>\n\n"
+                + f"🎶 {safe_text(song['title'])}"
+            )
+        elif chat_id in vc_missing_chats:
+            await update_play_process(
+                "⚠️ <b>Voice Chat चालू नहीं है।</b>\n"
+                "पहले Telegram में Voice Chat manually शुरू करें। गाना Queue में सुरक्षित है।"
+            )
+        else:
+            await update_play_process("❌ <b>गाना शुरू नहीं हो पाया।</b>")
 
     except Exception as error:
         print(f"❌ PLAY COMMAND ERROR: {error}")
         traceback.print_exc()
-        try:
-            await message.reply_text(
-                bot_header() + "❌ गाना खोजने या चलाने में समस्या हुई।"
-            )
-        except Exception:
-            pass
+        await update_play_process("❌ <b>गाना खोजने या चलाने में समस्या हुई।</b>")
 
 
 # ==================================================
