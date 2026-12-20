@@ -26,6 +26,7 @@ from pyrogram.types import (
 from pyrogram.errors import FloodWait
 
 from pytgcalls import PyTgCalls
+from pytgcalls import filters as call_filters
 from pytgcalls.types import (
     MediaStream,
     AudioQuality,
