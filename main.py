@@ -25,7 +25,7 @@ from pyrogram.types import (
 )
 from pyrogram.errors import FloodWait
 
-from pytgcalls import PyTgCalls, filters as call_filters
+from pytgcalls import PyTgCalls
 from pytgcalls.types import (
     MediaStream,
     AudioQuality,
@@ -944,9 +944,6 @@ async def play_next(chat_id):
             watchdog = audio_watchdog_tasks.pop(chat_id, None)
             if watchdog and not watchdog.done():
                 watchdog.cancel()
-            await leave_assistant_from_vc(
-                chat_id, reason="song_transition"
-            )
             if isinstance(previous_song, dict):
                 previous_song.clear()
 
@@ -1002,7 +999,6 @@ async def play_next(chat_id):
                         return False
 
                     current_songs[chat_id] = song
-                    start_audio_watchdog(chat_id)
                     stream_started_at[chat_id] = time.monotonic()
                     song["started_monotonic"] = stream_started_at[chat_id]
                     song["elapsed_before_pause"] = 0
@@ -1161,9 +1157,6 @@ async def stream_ended_handler(_, update: StreamEnded):
     )
 
     if queues.get(chat_id):
-        await leave_assistant_from_vc(
-            chat_id, reason="automatic_song_transition"
-        )
         await play_next(chat_id)
 
     else:
@@ -1946,23 +1939,9 @@ async def main():
             call_filters.stream_end()
         )(stream_ended_handler)
 
-        calls.on_update(
-            call_filters.call_participant()
-        )(voice_participant_handler)
-
-        # Service updates are used only for silent queue cleanup on VC end.
-        bot.add_handler(
-            MessageHandler(
-                group_service_handler,
-                filters.group & filters.service
-            )
-        )
-
-        print("✅ All Welcome / Join / Leave / VC Notifications Removed")
-        print("✅ Silent VC End Cleanup Enabled")
+        print("✅ VC lifecycle/participant monitoring disabled")
         print("✅ Non-Blocking Command Auto Delete Enabled")
-        print("✅ Assistant joins on playback and leaves when queue is idle")
-        print("✅ Per-Group VC Generation Guard Enabled")
+        print("✅ Assistant stays connected during song transitions")
         print("✅ Admin-Only Music Controls Enabled (/play remains public)")
         print("✅ On-Demand Audio Extraction Enabled (No Preload)")
         print("✅ Song Duration / Progress Updates Enabled")
