@@ -97,6 +97,7 @@ USER_SESSION_ID = None
 stream_started_at = {}
 progress_tasks = {}
 audio_watchdog_tasks = {}
+control_locks = defaultdict(asyncio.Lock)
 
 
 http = requests.Session()
@@ -825,7 +826,6 @@ def search_youtube(query):
 
 def extract_audio_url(video_url):
     start = time.perf_counter()
-    audio_url = None
 
     options = {
         "format": "bestaudio[acodec!=none]/bestaudio/best",
@@ -842,33 +842,19 @@ def extract_audio_url(video_url):
         "overwrites": True
     }
 
-    try:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(
-                video_url,
-                download=False
-            )
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(video_url, download=False)
+        if not info:
+            raise ValueError("Audio जानकारी नहीं मिली।")
 
-            if not info:
-                raise ValueError("Audio जानकारी नहीं मिली।")
+        audio_url = info.get("url")
+        duration = info.get("duration")
+        if not audio_url:
+            raise ValueError("Direct Audio URL नहीं मिला।")
+        del info
 
-            audio_url = info.get("url")
-            duration = info.get("duration")
-
-            if not audio_url:
-                raise ValueError("Direct Audio URL नहीं मिला।")
-
-            del info
-
-        print(
-            f"⚡ Extraction Time: "
-            f"{time.perf_counter() - start:.2f}s"
-        )
-
-        return {"url": audio_url, "duration": duration}
-
-    finally:
-        gc.collect()
+    print(f"⚡ Extraction Time: {time.perf_counter() - start:.2f}s")
+    return {"url": audio_url, "duration": duration}
 
 
 # ==================================================
@@ -1000,6 +986,7 @@ async def play_next(chat_id):
                         return False
 
                     current_songs[chat_id] = song
+                    start_audio_watchdog(chat_id)
                     stream_started_at[chat_id] = time.monotonic()
                     song["started_monotonic"] = stream_started_at[chat_id]
                     song["elapsed_before_pause"] = 0
@@ -1311,26 +1298,33 @@ async def play_command(client, message):
 # ==================================================
 
 async def pause_action(chat_id):
-    if chat_id not in current_songs:
-        return False, "अभी कोई गाना नहीं चल रहा है।"
+    async with control_locks[chat_id]:
+        song = current_songs.get(chat_id)
+        if not song:
+            return False, "अभी कोई गाना नहीं चल रहा है।"
+        if song.get("paused_at") is not None:
+            return True, "⏸️ गाना पहले से Pause है।"
 
-    await calls.pause_stream(chat_id)
-    song = current_songs[chat_id]
-    if not song.get("paused_at"):
-        song["paused_at"] = time.monotonic()
-    status_message = song.get("status_message")
-    if status_message:
         try:
-            await status_message.edit_text(
-                now_playing_text(song),
-                reply_markup=music_keyboard(chat_id),
-                disable_web_page_preview=True
-            )
-        except Exception:
-            pass
+            await calls.pause_stream(chat_id)
+        except Exception as error:
+            print(f"❌ PAUSE STREAM FAILED | Chat={chat_id}: {type(error).__name__}: {error}")
+            return False, "Pause नहीं हो पाया। Voice Chat connection जाँचें।"
 
-    return True, "⏸️ गाना रोक दिया गया है।"
+        # Update state only after PyTgCalls confirms the pause operation.
+        song["paused_at"] = time.monotonic()
+        status_message = song.get("status_message")
+        if status_message:
+            try:
+                await status_message.edit_text(
+                    now_playing_text(song),
+                    reply_markup=music_keyboard(chat_id),
+                    disable_web_page_preview=True
+                )
+            except Exception as error:
+                print(f"⚠️ PAUSE UI UPDATE FAILED | Chat={chat_id}: {error}")
 
+        return True, "⏸️ गाना Pause कर दिया गया है।"
 
 @auto_delete_command
 @admin_only
@@ -1355,33 +1349,42 @@ async def pause_command(client, message):
 # ==================================================
 
 async def resume_action(chat_id):
-    if chat_id not in current_songs:
-        return False, "अभी कोई गाना नहीं चल रहा है।"
+    async with control_locks[chat_id]:
+        song = current_songs.get(chat_id)
+        if not song:
+            return False, "अभी कोई गाना नहीं चल रहा है।"
+        paused_at = song.get("paused_at")
+        if paused_at is None:
+            return True, "▶️ गाना पहले से चल रहा है।"
 
-    await calls.resume_stream(chat_id)
-    try:
-        await calls.unmute(chat_id)
-    except Exception as unmute_error:
-        print(f"⚠️ Resume unmute warning {chat_id}: {unmute_error}")
-    song = current_songs[chat_id]
-    paused_at = song.get("paused_at")
-    if paused_at:
-        song["elapsed_before_pause"] = song_elapsed(song)
+        try:
+            await calls.resume_stream(chat_id)
+            # Explicitly unmute after resume; this helps recover muted output.
+            await calls.unmute(chat_id)
+        except Exception as error:
+            print(f"❌ RESUME STREAM FAILED | Chat={chat_id}: {type(error).__name__}: {error}")
+            return False, "Resume नहीं हो पाया। Voice Chat connection जाँचें।"
+
+        paused_duration = max(0, time.monotonic() - paused_at)
+        song["elapsed_before_pause"] = song.get("elapsed_before_pause", 0) + max(
+            0, paused_at - song.get("started_monotonic", paused_at)
+        )
         song["started_monotonic"] = time.monotonic()
         song["paused_at"] = None
-    status_message = song.get("status_message")
-    if status_message:
-        try:
-            await status_message.edit_text(
-                now_playing_text(song),
-                reply_markup=music_keyboard(chat_id),
-                disable_web_page_preview=True
-            )
-        except Exception:
-            pass
 
-    return True, "▶️ गाना फिर शुरू हो गया है।"
+        status_message = song.get("status_message")
+        if status_message:
+            try:
+                await status_message.edit_text(
+                    now_playing_text(song),
+                    reply_markup=music_keyboard(chat_id),
+                    disable_web_page_preview=True
+                )
+            except Exception as error:
+                print(f"⚠️ RESUME UI UPDATE FAILED | Chat={chat_id}: {error}")
 
+        print(f"▶️ RESUMED | Chat={chat_id} | PausedFor={paused_duration:.1f}s")
+        return True, "▶️ गाना Resume कर दिया गया है।"
 
 @auto_delete_command
 @admin_only
