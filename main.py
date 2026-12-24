@@ -704,10 +704,10 @@ def now_playing_text(song):
 
 
 async def progress_updater(chat_id, song, status_message):
-    """Edit the existing Now Playing message every 15 seconds."""
+    """Refresh Now Playing progress every 5 seconds without excessive edits."""
     try:
         while current_songs.get(chat_id) is song:
-            await asyncio.sleep(15)
+            await asyncio.sleep(5)
             if current_songs.get(chat_id) is not song:
                 break
             try:
@@ -849,6 +849,14 @@ def extract_audio_url(video_url):
         "overwrites": True
     }
 
+    # SillyDev में cookies.txt upload किया हो तो yt-dlp उसे इस्तेमाल करेगा।
+    cookie_file = BASE_DIR / "cookies.txt"
+    if cookie_file.is_file():
+        options["cookiefile"] = str(cookie_file)
+        print("🍪 YouTube cookies enabled")
+    else:
+        print("ℹ️ cookies.txt नहीं मिली; बिना cookies extraction की कोशिश होगी")
+
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(video_url, download=False)
         if not info:
@@ -892,14 +900,9 @@ async def play_next(chat_id):
     generation_changed = False
 
     try:
-        # If a song is currently active (for example, /skip was used),
-        # leave the VC while preparing the replacement track. calls.play()
-        # reconnects to the still-running Telegram voice chat when ready.
-        previous_song = current_songs.pop(chat_id, None)
-        if previous_song is not None:
-            stop_progress_updater(chat_id)
-            if isinstance(previous_song, dict):
-                previous_song.clear()
+        # Current audio/state is retained while the next URL is extracted.
+        # calls.play() replaces the active source only after extraction succeeds.
+        previous_song = current_songs.get(chat_id)
 
         while queues.get(chat_id):
             if chat_generation[chat_id] != generation:
@@ -925,14 +928,6 @@ async def play_next(chat_id):
                         song.clear()
                         return False
 
-                                        # Existing VC session में ही नया audio source चलाएँ
-                    stream_started_at.pop(chat_id, None)
-
-                    if chat_generation[chat_id] != generation:
-                        generation_changed = True
-                        song.clear()
-                        return False
-
                     media_stream = MediaStream(
                         audio_url,
                         AudioQuality.HIGH
@@ -949,10 +944,20 @@ async def play_next(chat_id):
                         song.clear()
                         return False
 
-                    if chat_generation[chat_id] != generation:
-                        generation_changed = True
-                        song.clear()
-                        return False
+                    # Make sure a previously muted outgoing stream is unmuted.
+                    # An unmute warning must not discard a successfully started track.
+                    try:
+                        await calls.unmute(chat_id)
+                        print(f"🔊 OUTGOING STREAM UNMUTE REQUESTED | Chat={chat_id}")
+                    except Exception as unmute_error:
+                        print(
+                            f"⚠️ OUTGOING UNMUTE WARNING | Chat={chat_id} | "
+                            f"{type(unmute_error).__name__}: {unmute_error}"
+                        )
+
+                    if previous_song is not None and previous_song is not song:
+                        stop_progress_updater(chat_id)
+                        previous_song.clear()
 
                     current_songs[chat_id] = song
                     stream_started_at[chat_id] = time.monotonic()
@@ -1036,6 +1041,11 @@ async def play_next(chat_id):
                     )
                     if no_call:
                         queues[chat_id].appendleft(song)
+                        if previous_song is not None and current_songs.get(chat_id) is previous_song:
+                            stop_progress_updater(chat_id)
+                            current_songs.pop(chat_id, None)
+                            previous_song.clear()
+                            previous_song = None
                         vc_missing_chats.add(chat_id)
                         print(
                             f"⚠️ VC unavailable in {chat_id}; "
@@ -1044,8 +1054,16 @@ async def play_next(chat_id):
                         )
                         return False
 
-                    if attempt == 1:
+                    # Do not retry YouTube's explicit bot-check/auth failure twice;
+                    # repeating the same request without changing cookies cannot help.
+                    auth_blocked = (
+                        "SIGN IN TO CONFIRM" in error_text
+                        or "USE --COOKIES" in error_text
+                        or "CONFIRM YOU’RE NOT A BOT" in error_text
+                    )
+                    if auth_blocked or attempt == 1:
                         song.clear()
+                        break
 
             if played:
                 return True
@@ -1059,6 +1077,12 @@ async def play_next(chat_id):
                 )
             except Exception as notify_error:
                 print(f"⚠️ Playback error message failed: {notify_error}")
+
+        # If this was a failed /skip replacement, the old stream may still be
+        # active. Keep its state and stay connected instead of disconnecting it.
+        if previous_song is not None and current_songs.get(chat_id) is previous_song:
+            print(f"ℹ️ REPLACEMENT FAILED; PREVIOUS TRACK STATE RETAINED | Chat={chat_id}")
+            return False
 
         current_songs.pop(chat_id, None)
         await leave_assistant_from_vc(chat_id, reason="queue_finished")
@@ -1420,7 +1444,6 @@ async def skip_action(chat_id):
     try:
         if queues.get(chat_id):
             old_song = current_songs.get(chat_id)
-            stop_progress_updater(chat_id)
 
             success = await play_next(chat_id)
 
@@ -1485,6 +1508,7 @@ async def stop_action(chat_id):
         return False, "Stop पहले से चल रहा है।"
 
     stop_in_progress.add(chat_id)
+    chat_generation[chat_id] += 1
 
     try:
         queues[chat_id].clear()
@@ -1943,9 +1967,16 @@ async def main():
             call_filters.stream_end()
         )(stream_ended_handler)
 
-        print("✅ VC lifecycle/participant monitoring disabled")
+        bot.add_handler(
+            MessageHandler(
+                group_service_handler,
+                filters.video_chat_started | filters.video_chat_ended
+            )
+        )
+        print("✅ Silent VC start/end lifecycle monitoring enabled")
+        print("ℹ️ Participant monitoring remains disabled (not needed for playback)")
         print("✅ Non-Blocking Command Auto Delete Enabled")
-        print("✅ Audio session reset enabled between tracks (VC itself stays active)")
+        print("✅ Track transitions reuse the active VC session")
         print("✅ Admin-Only Music Controls Enabled (/play remains public)")
         print("✅ On-Demand Audio Extraction Enabled (No Preload)")
         print("✅ Song Duration / Progress Updates Enabled")
@@ -2018,6 +2049,13 @@ async def main():
             if not task.done():
                 task.cancel()
         progress_tasks.clear()
+
+        try:
+            if calls:
+                await calls.stop()
+                print("✅ PyTgCalls stopped cleanly")
+        except Exception as error:
+            print(f"⚠️ PyTgCalls shutdown warning: {type(error).__name__}: {error}")
 
         try:
             if user and user.is_connected:
