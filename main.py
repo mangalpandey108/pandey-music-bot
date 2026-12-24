@@ -941,10 +941,24 @@ async def play_next(chat_id):
                             f"🔊 Outgoing stream unmute requested: "
                             f"Chat={chat_id} | Result={unmute_result}"
                         )
+                        # On stream replacement, NTgCalls can finish applying
+                        # the new outgoing source just after play() returns.
+                        # Re-apply unmute once after the source settles.
+                        await asyncio.sleep(0.4)
+                        if chat_generation[chat_id] != generation:
+                            generation_changed = True
+                            song.clear()
+                            return False
+                        second_unmute = await calls.unmute(chat_id)
+                        print(
+                            f"🔊 Stream unmute recheck: "
+                            f"Chat={chat_id} | Result={second_unmute}"
+                        )
                     except Exception as unmute_error:
                         print(
                             f"⚠️ Stream unmute warning: "
-                            f"Chat={chat_id} | {unmute_error}"
+                            f"Chat={chat_id} | "
+                            f"{type(unmute_error).__name__}: {unmute_error}"
                         )
 
                     if chat_generation[chat_id] != generation:
@@ -1083,52 +1097,84 @@ async def stream_ended_handler(_, update: StreamEnded):
         return
 
     # Replacing a stream can emit a delayed StreamEnded for the previous song.
-    # Ignore that event briefly so it cannot consume the newly-started song.
     started_at = stream_started_at.get(chat_id, 0)
-    if started_at and time.monotonic() - started_at < 3.0:
-        print(f"ℹ️ STALE STREAM END IGNORED | {chat_id}")
+    age = time.monotonic() - started_at if started_at else None
+    if age is not None and age < 3.0:
+        print(
+            f"ℹ️ STALE STREAM END IGNORED | Chat={chat_id} | "
+            f"StreamAge={age:.2f}s"
+        )
         return
 
-    if (
-        chat_id in skip_in_progress
-        or chat_id in stop_in_progress
-    ):
+    if chat_id in playback_starting:
+        print(f"ℹ️ STREAM END IGNORED; replacement is starting | {chat_id}")
         return
 
-    stop_progress_updater(chat_id)
+    if chat_id in skip_in_progress or chat_id in stop_in_progress:
+        print(f"ℹ️ STREAM END IGNORED; skip/stop in progress | {chat_id}")
+        return
+
     old_song = current_songs.pop(chat_id, None)
+    stop_progress_updater(chat_id)
+    stream_started_at.pop(chat_id, None)
 
     if old_song:
-        if chat_id in loop_enabled:
+        elapsed = song_elapsed(old_song)
+        duration = old_song.get("duration")
+        if duration:
+            duration = max(1, float(duration))
+            remaining = max(0.0, duration - elapsed)
+            print(
+                f"📊 STREAM END CHECK | Chat={chat_id} | "
+                f"Elapsed={elapsed}s | Duration={duration:.1f}s | "
+                f"Remaining={remaining:.1f}s"
+            )
+        else:
+            remaining = 0.0
+
+        # A 4-minute track must not be treated as completed after only a few
+        # seconds. Retry one premature end; if it happens again, discard the
+        # failed item and continue to the next queued song (no endless loop).
+        early_end = bool(duration and elapsed < max(10.0, duration - 8.0))
+        if early_end:
+            retries = int(old_song.get("_early_stream_retries", 0))
+            if retries < 1:
+                old_song["_early_stream_retries"] = retries + 1
+                queues[chat_id].appendleft(old_song)
+                print(
+                    f"⚠️ EARLY STREAM END | Retrying current song "
+                    f"({retries + 1}/1) | Chat={chat_id}"
+                )
+            else:
+                print(
+                    f"❌ STREAM FAILED TWICE EARLY | Skipping song | "
+                    f"Chat={chat_id}"
+                )
+                old_song.clear()
+                del old_song
+        elif chat_id in loop_enabled:
+            old_song.pop("_early_stream_retries", None)
             queues[chat_id].appendleft(old_song)
+            print(f"🔁 SONG COMPLETED; LOOP REQUEUED | Chat={chat_id}")
         else:
             old_song.clear()
             del old_song
 
-    memory_cleanup(
-        chat_id,
-        reason="stream_ended"
-    )
+    memory_cleanup(chat_id, reason="stream_ended")
 
     if queues.get(chat_id):
         await play_next(chat_id)
-
     else:
         try:
             await telegram_send(
                 chat_id,
                 bot_header() + "✅ Queue समाप्त हो गई।"
             )
-
         except Exception as error:
             print(f"⚠️ Queue end message failed: {error}")
 
-    
         await leave_assistant_from_vc(chat_id, reason="queue_empty")
-        memory_cleanup(
-            chat_id,
-            reason="queue_empty"
-        )
+        memory_cleanup(chat_id, reason="queue_empty")
 
 
 # ==================================================
