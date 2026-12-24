@@ -941,7 +941,7 @@ async def play_next(chat_id):
                     await calls.play(
                         chat_id,
                         media_stream,
-                        config=GroupCallConfig(auto_start=False)
+                        config=GroupCallConfig(auto_start=True)
                     )
 
                     if chat_generation[chat_id] != generation:
