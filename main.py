@@ -925,87 +925,29 @@ async def play_next(chat_id):
                         song.clear()
                         return False
 
-                    # Hard-reset the assistant's old PyTgCalls session before
-                    # every new track. Replacing the source with play() alone
-                    # can leave a stale outgoing audio source after Skip/Loop.
-                    # leave_call disconnects only this assistant; the Telegram
-                    # group's voice chat itself remains active.
+                                        # Existing VC session में ही नया audio source चलाएँ
                     stream_started_at.pop(chat_id, None)
-                    try:
-                        await calls.leave_call(chat_id)
-                        print(
-                            f"🔄 OLD AUDIO SESSION CLOSED | Chat={chat_id} "
-                            f"| Reason=track_transition"
-                        )
-                    except Exception as reset_error:
-                        reset_name = type(reset_error).__name__.upper()
-                        reset_text = str(reset_error).upper()
-                        already_left = any(
-                            token in reset_name or token in reset_text
-                            for token in (
-                                "CONNECTIONNOTFOUND",
-                                "NOTINCALL",
-                                "NOACTIVECALL",
-                                "NO_ACTIVE_CALL",
-                                "GROUPCALLNOTFOUND",
-                            )
-                        )
-                        if already_left:
-                            print(
-                                f"ℹ️ NO OLD AUDIO SESSION | Chat={chat_id} "
-                                f"| {type(reset_error).__name__}"
-                            )
-                        else:
-                            print(
-                                f"⚠️ OLD AUDIO SESSION RESET WARNING | "
-                                f"Chat={chat_id} | "
-                                f"{type(reset_error).__name__}: {reset_error}"
-                            )
-
-                    # Give NTgCalls a short moment to release the previous
-                    # outgoing source before joining and publishing the new one.
-                    await asyncio.sleep(0.35)
 
                     if chat_generation[chat_id] != generation:
                         generation_changed = True
                         song.clear()
                         return False
 
-                    media_stream = MediaStream(audio_url, AudioQuality.HIGH)
+                    media_stream = MediaStream(
+                        audio_url,
+                        AudioQuality.HIGH
+                    )
+
                     await calls.play(
                         chat_id,
                         media_stream,
                         config=GroupCallConfig(auto_start=False)
                     )
 
-                    # Explicitly unmute the outgoing PyTgCalls stream.
-                    # Telegram participant mute permission and stream mute state
-                    # are separate; do not let an unmute failure hide playback.
-                    try:
-                        unmute_result = await calls.unmute(chat_id)
-                        print(
-                            f"🔊 Outgoing stream unmute requested: "
-                            f"Chat={chat_id} | Result={unmute_result}"
-                        )
-                        # On stream replacement, NTgCalls can finish applying
-                        # the new outgoing source just after play() returns.
-                        # Re-apply unmute once after the source settles.
-                        await asyncio.sleep(0.4)
-                        if chat_generation[chat_id] != generation:
-                            generation_changed = True
-                            song.clear()
-                            return False
-                        second_unmute = await calls.unmute(chat_id)
-                        print(
-                            f"🔊 Stream unmute recheck: "
-                            f"Chat={chat_id} | Result={second_unmute}"
-                        )
-                    except Exception as unmute_error:
-                        print(
-                            f"⚠️ Stream unmute warning: "
-                            f"Chat={chat_id} | "
-                            f"{type(unmute_error).__name__}: {unmute_error}"
-                        )
+                    if chat_generation[chat_id] != generation:
+                        generation_changed = True
+                        song.clear()
+                        return False
 
                     if chat_generation[chat_id] != generation:
                         generation_changed = True
