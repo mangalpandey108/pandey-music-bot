@@ -925,6 +925,52 @@ async def play_next(chat_id):
                         song.clear()
                         return False
 
+                    # Hard-reset the assistant's old PyTgCalls session before
+                    # every new track. Replacing the source with play() alone
+                    # can leave a stale outgoing audio source after Skip/Loop.
+                    # leave_call disconnects only this assistant; the Telegram
+                    # group's voice chat itself remains active.
+                    stream_started_at.pop(chat_id, None)
+                    try:
+                        await calls.leave_call(chat_id)
+                        print(
+                            f"🔄 OLD AUDIO SESSION CLOSED | Chat={chat_id} "
+                            f"| Reason=track_transition"
+                        )
+                    except Exception as reset_error:
+                        reset_name = type(reset_error).__name__.upper()
+                        reset_text = str(reset_error).upper()
+                        already_left = any(
+                            token in reset_name or token in reset_text
+                            for token in (
+                                "CONNECTIONNOTFOUND",
+                                "NOTINCALL",
+                                "NOACTIVECALL",
+                                "NO_ACTIVE_CALL",
+                                "GROUPCALLNOTFOUND",
+                            )
+                        )
+                        if already_left:
+                            print(
+                                f"ℹ️ NO OLD AUDIO SESSION | Chat={chat_id} "
+                                f"| {type(reset_error).__name__}"
+                            )
+                        else:
+                            print(
+                                f"⚠️ OLD AUDIO SESSION RESET WARNING | "
+                                f"Chat={chat_id} | "
+                                f"{type(reset_error).__name__}: {reset_error}"
+                            )
+
+                    # Give NTgCalls a short moment to release the previous
+                    # outgoing source before joining and publishing the new one.
+                    await asyncio.sleep(0.35)
+
+                    if chat_generation[chat_id] != generation:
+                        generation_changed = True
+                        song.clear()
+                        return False
+
                     media_stream = MediaStream(audio_url, AudioQuality.HIGH)
                     await calls.play(
                         chat_id,
@@ -1957,7 +2003,7 @@ async def main():
 
         print("✅ VC lifecycle/participant monitoring disabled")
         print("✅ Non-Blocking Command Auto Delete Enabled")
-        print("✅ Assistant stays connected during song transitions")
+        print("✅ Audio session reset enabled between tracks (VC itself stays active)")
         print("✅ Admin-Only Music Controls Enabled (/play remains public)")
         print("✅ On-Demand Audio Extraction Enabled (No Preload)")
         print("✅ Song Duration / Progress Updates Enabled")
