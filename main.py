@@ -106,10 +106,6 @@ stream_started_at = {}
 progress_tasks = {}
 control_locks = defaultdict(asyncio.Lock)
 
-# A stream that ends almost immediately is treated as a failed/silent attempt.
-# Such a track must never be put back into Loop; move on to the next queue item.
-MIN_VALID_STREAM_SECONDS = 15.0
-
 
 http = requests.Session()
 
@@ -920,15 +916,9 @@ async def play_next(chat_id):
                         f"| Chat={chat_id} | Attempt={attempt + 1}"
                     )
 
-                    extraction_finished_at = time.perf_counter()
                     extracted = await get_audio_url_for_song(song)
-                    extraction_time = time.perf_counter() - extraction_finished_at
                     audio_url = extracted["url"]
                     song["duration"] = extracted.get("duration")
-                    print(
-                        f"⚡ EXTRACTION READY | Chat={chat_id} | "
-                        f"Time={extraction_time:.2f}s | Starting playback immediately"
-                    )
 
                     if chat_generation[chat_id] != generation:
                         generation_changed = True
@@ -936,15 +926,10 @@ async def play_next(chat_id):
                         return False
 
                     media_stream = MediaStream(audio_url, AudioQuality.HIGH)
-                    play_call_started_at = time.perf_counter()
                     await calls.play(
                         chat_id,
                         media_stream,
                         config=GroupCallConfig(auto_start=False)
-                    )
-                    print(
-                        f"🚀 PLAY REQUEST ACCEPTED | Chat={chat_id} | "
-                        f"CallTime={time.perf_counter() - play_call_started_at:.2f}s"
                     )
 
                     # Explicitly unmute the outgoing PyTgCalls stream.
@@ -1097,67 +1082,33 @@ async def stream_ended_handler(_, update: StreamEnded):
         print(f"ℹ️ STREAM END IGNORED; VC is marked absent | {chat_id}")
         return
 
+    # Replacing a stream can emit a delayed StreamEnded for the previous song.
+    # Ignore that event briefly so it cannot consume the newly-started song.
+    started_at = stream_started_at.get(chat_id, 0)
+    if started_at and time.monotonic() - started_at < 3.0:
+        print(f"ℹ️ STALE STREAM END IGNORED | {chat_id}")
+        return
+
     if (
         chat_id in skip_in_progress
         or chat_id in stop_in_progress
     ):
         return
 
-    old_song = current_songs.get(chat_id)
-    if not old_song:
-        print(f"ℹ️ STREAM END IGNORED; no active song | Chat={chat_id}")
-        return
-
-    # A real song should not finish a few seconds after it starts. This also
-    # prevents an early silent/failed stream from being recycled forever by Loop.
-    elapsed = song_elapsed(old_song)
-    duration = old_song.get("duration")
-    try:
-        duration = float(duration) if duration is not None else None
-    except (TypeError, ValueError):
-        duration = None
-
-    early_end_limit = MIN_VALID_STREAM_SECONDS
-    if duration and duration > 0:
-        early_end_limit = min(
-            MIN_VALID_STREAM_SECONDS,
-            max(5.0, duration * 0.10)
-        )
-
-    failed_early = elapsed < early_end_limit
-    if failed_early:
-        print(
-            f"🧹 EARLY STREAM END - DISCARDING TRACK (NO LOOP) | "
-            f"Chat={chat_id} | Played={elapsed}s | "
-            f"Required={early_end_limit:.1f}s | Title={old_song.get('title', 'Unknown')}"
-        )
-
     stop_progress_updater(chat_id)
     old_song = current_songs.pop(chat_id, None)
-    stream_started_at.pop(chat_id, None)
 
     if old_song:
-        if chat_id in loop_enabled and not failed_early:
+        if chat_id in loop_enabled:
             queues[chat_id].appendleft(old_song)
-            print(f"🔁 LOOP REQUEUED | Chat={chat_id} | {old_song.get('title', 'Unknown')}")
         else:
             old_song.clear()
             del old_song
 
     memory_cleanup(
         chat_id,
-        reason="early_stream_failure" if failed_early else "stream_ended"
+        reason="stream_ended"
     )
-
-    if failed_early:
-        try:
-            await telegram_send(
-                chat_id,
-                bot_header()
-                + "⚠️ यह गाना बहुत जल्दी बंद हो गया, इसलिए इसे Loop/Queue में दोबारा नहीं चलाया जाएगा। अगले गाने पर जा रहा हूँ।"
-            )
-        except Exception as notify_error:
-            print(f"⚠️ Early stream notice failed: {notify_error}")
 
     if queues.get(chat_id):
         await play_next(chat_id)
@@ -1168,9 +1119,11 @@ async def stream_ended_handler(_, update: StreamEnded):
                 chat_id,
                 bot_header() + "✅ Queue समाप्त हो गई।"
             )
+
         except Exception as error:
             print(f"⚠️ Queue end message failed: {error}")
 
+    
         await leave_assistant_from_vc(chat_id, reason="queue_empty")
         memory_cleanup(
             chat_id,
