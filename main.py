@@ -23,7 +23,7 @@ from pyrogram.types import (
     BotCommandScopeDefault,
     BotCommandScopeAllGroupChats,
 )
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodWait, MessageNotModified
 
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as call_filters
@@ -33,6 +33,14 @@ from pytgcalls.types import (
     StreamEnded,
     GroupCallConfig,
 )
+
+
+async def safe_edit_text(message, *args, **kwargs):
+    """Edit a Telegram message; identical content is a harmless no-op."""
+    try:
+        return await message.edit_text(*args, **kwargs)
+    except MessageNotModified:
+        return None
 
 
 # ==================================================
@@ -703,7 +711,7 @@ async def progress_updater(chat_id, song, status_message):
             if current_songs.get(chat_id) is not song:
                 break
             try:
-                await status_message.edit_text(
+                await safe_edit_text(status_message, 
                     now_playing_text(song),
                     reply_markup=music_keyboard(chat_id),
                     disable_web_page_preview=True
@@ -1274,7 +1282,7 @@ async def pause_action(chat_id):
         status_message = song.get("status_message")
         if status_message:
             try:
-                await status_message.edit_text(
+                await safe_edit_text(status_message, 
                     now_playing_text(song),
                     reply_markup=music_keyboard(chat_id),
                     disable_web_page_preview=True
@@ -1333,7 +1341,7 @@ async def resume_action(chat_id):
         status_message = song.get("status_message")
         if status_message:
             try:
-                await status_message.edit_text(
+                await safe_edit_text(status_message, 
                     now_playing_text(song),
                     reply_markup=music_keyboard(chat_id),
                     disable_web_page_preview=True
@@ -1613,7 +1621,7 @@ async def restart_command(client, message):
         )
 
         try:
-            await status_message.edit_text(
+            await safe_edit_text(status_message, 
                 "Pandey Music Bot restart failed"
             )
         except Exception as edit_error:
@@ -1631,7 +1639,7 @@ async def restart_command(client, message):
         )
 
         try:
-            await status_message.edit_text(
+            await safe_edit_text(status_message, 
                 "Pandey Music Bot restart failed"
             )
         except Exception as edit_error:
@@ -1708,13 +1716,13 @@ async def music_callback(client, callback_query):
                 ok, result = True, "🔁 Loop चालू है।"
         elif action in ("queue", "refresh"):
             ok, result = True, "Queue अपडेट हो गई।"
-            await callback_query.message.edit_text(
+            await safe_edit_text(callback_query.message, 
                 queue_text(target_chat),
                 reply_markup=music_keyboard(target_chat),
                 disable_web_page_preview=True
             )
         else:
-            await status_message.edit_text(bot_header() + "❌ Unknown Button")
+            await safe_edit_text(status_message, bot_header() + "❌ Unknown Button")
             return
 
         if ok:
@@ -1723,33 +1731,33 @@ async def music_callback(client, callback_query):
             final_status = process_header() + f"⚠️ <b>{label} पूरा नहीं हुआ।</b>\n{safe_text(result)}"
 
         if status_message:
-            await status_message.edit_text(final_status)
+            await safe_edit_text(status_message, final_status)
 
         if action in ("stop", "end"):
-            await callback_query.message.edit_text(
+            await safe_edit_text(callback_query.message, 
                 bot_header() + "⏹️ <b>PLAYBACK ENDED</b>\n📭 Queue साफ कर दी गई है।",
                 reply_markup=None
             )
         elif action == "skip":
             current = current_songs.get(target_chat)
             if current:
-                await callback_query.message.edit_text(
+                await safe_edit_text(callback_query.message, 
                     now_playing_text(current),
                     reply_markup=music_keyboard(target_chat)
                 )
             else:
-                await callback_query.message.edit_text(
+                await safe_edit_text(callback_query.message, 
                     bot_header() + safe_text(result), reply_markup=None
                 )
         elif action in ("pause", "resume", "loop"):
             current = current_songs.get(target_chat)
             if current:
-                await callback_query.message.edit_text(
+                await safe_edit_text(callback_query.message, 
                     now_playing_text(current),
                     reply_markup=music_keyboard(target_chat)
                 )
             elif action == "loop":
-                await callback_query.message.edit_text(
+                await safe_edit_text(callback_query.message, 
                     queue_text(target_chat),
                     reply_markup=music_keyboard(target_chat),
                     disable_web_page_preview=True
@@ -1760,7 +1768,7 @@ async def music_callback(client, callback_query):
         traceback.print_exc()
         if status_message:
             try:
-                await status_message.edit_text(
+                await safe_edit_text(status_message, 
                     process_header() + f"❌ <b>{label} पूरा नहीं हुआ।</b>"
                 )
             except Exception:
