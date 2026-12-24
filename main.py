@@ -96,7 +96,6 @@ USER_SESSION_ID = None
 
 stream_started_at = {}
 progress_tasks = {}
-audio_watchdog_tasks = {}
 control_locks = defaultdict(asyncio.Lock)
 
 
@@ -876,43 +875,6 @@ async def _resume_pending_queue(chat_id):
         await play_next(chat_id)
 
 
-async def audio_unmute_watchdog(chat_id):
-    """Keep an active, unpaused stream unmuted if Telegram/PyTgCalls mutes it."""
-    try:
-        while chat_id in current_songs:
-            await asyncio.sleep(12)
-            song = current_songs.get(chat_id)
-            if not song:
-                break
-            if song.get("paused_at") or chat_id in stop_in_progress:
-                continue
-            try:
-                result = await calls.unmute(chat_id)
-                print(
-                    f"🔊 AUDIO WATCHDOG | Chat={chat_id} | "
-                    f"Unmute={result}"
-                )
-            except Exception as error:
-                print(
-                    f"⚠️ AUDIO WATCHDOG WARNING | Chat={chat_id} | "
-                    f"{type(error).__name__}: {error}"
-                )
-    except asyncio.CancelledError:
-        raise
-    finally:
-        if audio_watchdog_tasks.get(chat_id) is asyncio.current_task():
-            audio_watchdog_tasks.pop(chat_id, None)
-
-
-def start_audio_watchdog(chat_id):
-    task = audio_watchdog_tasks.get(chat_id)
-    if task and not task.done():
-        return
-    audio_watchdog_tasks[chat_id] = asyncio.create_task(
-        audio_unmute_watchdog(chat_id)
-    )
-
-
 async def play_next(chat_id):
     if chat_id in playback_starting:
         return False
@@ -928,9 +890,6 @@ async def play_next(chat_id):
         previous_song = current_songs.pop(chat_id, None)
         if previous_song is not None:
             stop_progress_updater(chat_id)
-            watchdog = audio_watchdog_tasks.pop(chat_id, None)
-            if watchdog and not watchdog.done():
-                watchdog.cancel()
             if isinstance(previous_song, dict):
                 previous_song.clear()
 
@@ -986,7 +945,6 @@ async def play_next(chat_id):
                         return False
 
                     current_songs[chat_id] = song
-                    start_audio_watchdog(chat_id)
                     stream_started_at[chat_id] = time.monotonic()
                     song["started_monotonic"] = stream_started_at[chat_id]
                     song["elapsed_before_pause"] = 0
@@ -1306,7 +1264,7 @@ async def pause_action(chat_id):
             return True, "⏸️ गाना पहले से Pause है।"
 
         try:
-            await calls.pause_stream(chat_id)
+            await calls.pause(chat_id)
         except Exception as error:
             print(f"❌ PAUSE STREAM FAILED | Chat={chat_id}: {type(error).__name__}: {error}")
             return False, "Pause नहीं हो पाया। Voice Chat connection जाँचें।"
@@ -1358,7 +1316,7 @@ async def resume_action(chat_id):
             return True, "▶️ गाना पहले से चल रहा है।"
 
         try:
-            await calls.resume_stream(chat_id)
+            await calls.resume(chat_id)
             # Explicitly unmute after resume; this helps recover muted output.
             await calls.unmute(chat_id)
         except Exception as error:
@@ -2018,11 +1976,6 @@ async def main():
             if not task.done():
                 task.cancel()
         progress_tasks.clear()
-
-        for task in list(audio_watchdog_tasks.values()):
-            if not task.done():
-                task.cancel()
-        audio_watchdog_tasks.clear()
 
         try:
             if user and user.is_connected:
