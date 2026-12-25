@@ -832,44 +832,98 @@ def search_youtube(query):
 # ==================================================
 
 def extract_audio_url(video_url):
+    """Extract a playable direct URL, with safe format/cookie fallbacks."""
     start = time.perf_counter()
+    cookie_file = BASE_DIR / "cookies.txt"
+    has_cookies = cookie_file.is_file() and cookie_file.stat().st_size > 0
 
-    options = {
-        "format": "bestaudio[acodec!=none]/bestaudio/best",
+    # Try the normal authenticated route first, then without cookies in case
+    # the exported cookie file is stale/unsupported. Finally allow best
+    # combined audio+video format when YouTube exposes no audio-only format.
+    profiles = [
+        (True, "bestaudio/best"),
+        (False, "bestaudio/best"),
+        (True, "best"),
+        (False, "best"),
+    ]
+    if not has_cookies:
+        profiles = [(False, fmt) for _, fmt in profiles]
+
+    class QuietFallbackLogger:
+        # yt-dlp logs expected profile failures (for example, unavailable
+        # formats) at ERROR level even though the next fallback may work.
+        # Suppress its internal console output; final failures are reported
+        # below with the actual exception.
+        def debug(self, message):
+            pass
+
+        def warning(self, message):
+            pass
+
+        def error(self, message):
+            pass
+
+    base_options = {
         "quiet": True,
         "no_warnings": True,
+        "logger": QuietFallbackLogger(),
         "noplaylist": True,
         "skip_download": True,
-        "socket_timeout": 15,
+        "socket_timeout": 20,
         "retries": 2,
         "extractor_retries": 2,
         "fragment_retries": 2,
         "cachedir": False,
         "nopart": True,
-        "overwrites": True
+        "overwrites": True,
     }
 
-    # SillyDev में cookies.txt upload किया हो तो yt-dlp उसे इस्तेमाल करेगा।
-    cookie_file = BASE_DIR / "cookies.txt"
-    if cookie_file.is_file():
-        options["cookiefile"] = str(cookie_file)
-        print("🍪 YouTube cookies enabled")
-    else:
-        print("ℹ️ cookies.txt नहीं मिली; बिना cookies extraction की कोशिश होगी")
+    last_error = None
+    for use_cookies, format_selector in profiles:
+        options = dict(base_options)
+        options["format"] = format_selector
+        if use_cookies and has_cookies:
+            options["cookiefile"] = str(cookie_file)
 
-    with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(video_url, download=False)
-        if not info:
-            raise ValueError("Audio जानकारी नहीं मिली।")
+        try:
+            print(
+                f"🔎 yt-dlp fallback: format={format_selector} | "
+                f"cookies={'ON' if use_cookies and has_cookies else 'OFF'}"
+            )
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(video_url, download=False)
 
-        audio_url = info.get("url")
-        duration = info.get("duration")
-        if not audio_url:
-            raise ValueError("Direct Audio URL नहीं मिला।")
-        del info
+            if not info:
+                raise ValueError("Audio जानकारी नहीं मिली।")
 
-    print(f"⚡ Extraction Time: {time.perf_counter() - start:.2f}s")
-    return {"url": audio_url, "duration": duration}
+            audio_url = info.get("url")
+            # Some extractors return a list of selected formats instead of
+            # one top-level URL. Prefer an actual audio-bearing stream.
+            if not audio_url:
+                for fmt in info.get("requested_formats") or info.get("formats") or []:
+                    if fmt.get("url") and fmt.get("acodec") not in (None, "none"):
+                        audio_url = fmt["url"]
+                        break
+
+            duration = info.get("duration")
+            if not audio_url:
+                raise ValueError("Direct playable stream URL नहीं मिला।")
+
+            print(f"⚡ Extraction Time: {time.perf_counter() - start:.2f}s")
+            return {"url": audio_url, "duration": duration}
+
+        except Exception as exc:
+            last_error = exc
+            # Intermediate profile failures are expected while trying the
+            # next fallback. Only report the final failure if every profile
+            # has failed; successful fallback stays clean in the console.
+            if (use_cookies, format_selector) == profiles[-1]:
+                print(
+                    f"❌ YouTube audio extraction failed after all fallbacks: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+
+    raise last_error or RuntimeError("YouTube से playable audio stream नहीं मिला।")
 
 
 # ==================================================
@@ -1275,6 +1329,10 @@ async def play_command(client, message):
                     await current_status_message.edit_reply_markup(
                         reply_markup=music_keyboard(chat_id)
                     )
+                except MessageNotModified:
+                    # Keyboard is already correct; Telegram reports this as
+                    # a 400 no-op, so do not print it as a real failure.
+                    pass
                 except Exception as keyboard_error:
                     print(
                         f"⚠️ Queue add: current music buttons restore failed "
